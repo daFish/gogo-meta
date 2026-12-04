@@ -1,4 +1,4 @@
-FROM alpine:3.24.4
+FROM alpine:3.25.0
 
 RUN apk -U upgrade --scripts=no apk-tools \
     && apk add --no-cache ca-certificates tzdata dumb-init \
