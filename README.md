@@ -372,13 +372,25 @@ only resolves with `-f` still validates without it.
 
 Overlay paths are resolved relative to the directory containing the primary config file.
 
-Write commands (`project create`, `project import`) only modify the primary config file — overlay projects are never absorbed into it.
+Write commands (`project create`, `project import`) modify exactly one config file and never absorb projects from another one:
+
+| Flags | File the project is written to |
+|-------|--------------------------------|
+| none | the primary config |
+| `--local` | the [`.gogo.local`](#personal-overlay-gogolocal) file that matches the primary's format |
+| `-f <file>` | `<file>`, relative to the directory containing the primary config |
+
+The overlay is created if it does not exist. Rewriting a YAML file drops its comments. Passing `-f` more than once, or together with `--local`, is an error. If a config merged before the overlay declares the same path with another URL, gogo warns that the new entry overrides it.
 
 ### Personal overlay: `.gogo.local`
 
 A `.gogo.local` file sitting next to the primary config is **auto-merged on every normal command** (no `-f` needed) — think of it like `docker-compose.override.yml`. Its filename follows the primary's format: `.gogo.local` beside a JSON `.gogo`, `.gogo.local.yaml` beside a `.gogo.yaml`. Merge order is **primary → `.gogo.local` → `-f` overlays**.
 
-Use it for personal additions: extra repos only you work with, a shared template you'd rather not pass with `-f` every time, or your own [`execution`](#execution) setting (for example `mode: sequential` when your git host limits concurrent connections) without touching the shared `.gogo`. It is **not** merged by write commands (`project create`, `project import`, `git clone`), so your personal projects never leak into the shared `.gogo`.
+Use it for personal additions: extra repos only you work with, a shared template you'd rather not pass with `-f` every time, or your own [`execution`](#execution) setting (for example `mode: sequential` when your git host limits concurrent connections) without touching the shared `.gogo`. It is **not** merged by write commands (`project create`, `project import`, `git clone`), so your personal projects never leak into the shared `.gogo`. To register a personal project, pass `--local`:
+
+```bash
+gogo project import tools/mine git@github.com:me/mine.git --local
+```
 
 #### Two-layer ignore model
 
@@ -386,13 +398,13 @@ The ignore destination mirrors the config layer, so personal choices never pollu
 
 | What | Ignored via |
 |------|-------------|
-| The `.gogo.local` file itself | shared `.gitignore` (like `.env`; each dev keeps their own uncommitted) — added automatically by `gogo init`, `project import`, and `migrate` |
-| Project dirs from the **shared** config (`.gogo`) | shared, tracked `.gitignore` |
+| The `.gogo.local` file itself | shared `.gitignore` (like `.env`; each dev keeps their own uncommitted) — added automatically by `gogo init`, `project import`, `project create --local`, and `migrate` |
+| Project dirs from the **shared** config (`.gogo`) or a shared `-f` overlay | shared, tracked `.gitignore` |
 | Project dirs from **`.gogo.local`** | `.git/info/exclude` — git's per-repo, uncommitted ignore; **never shared** |
 
-`gogo git update` auto-adds local-only project directories to `.git/info/exclude`, so a personal repo cloned into the umbrella stays out of `git status` without touching the shared `.gitignore`.
+`project import --local`, `project create --local` and `gogo git update` auto-add local-only project directories to `.git/info/exclude`, so a personal repo cloned into the umbrella stays out of `git status` without touching the shared `.gitignore`.
 
-> If a `.gogo.local.*` file exists in a format that doesn't match the primary (e.g. `.gogo.local.yaml` beside a JSON `.gogo`), gogo prints a warning that it will not be merged.
+> If a `.gogo.local.*` file exists in a format that doesn't match the primary (e.g. `.gogo.local.yaml` beside a JSON `.gogo`), gogo prints a warning that it will not be merged. `--local` always picks the matching file.
 
 > **Note:** the merged config is the effective config — a `.gogo.local` with invalid JSON/YAML, or with a key the [schema](#schema) does not know, makes **every** gogo command fail until you fix or remove the file. gogo fails loudly here on purpose: silently ignoring a broken overlay would run commands against a different project set than you think you have.
 
@@ -700,15 +712,23 @@ Create and initialize a new child repository.
 
 ```bash
 gogo project create libs/new-lib git@github.com:org/new-lib.git
+
+# Register it in your personal .gogo.local instead of .gogo
+gogo project create tools/mine git@github.com:me/mine.git --local
 ```
+
+| Option              | Description                                                                |
+| ------------------- | -------------------------------------------------------------------------- |
+| `--local`           | Register the project in `.gogo.local` instead of `.gogo`                   |
+| `-f, --file <file>` | Register the project in this overlay instead of `.gogo`; allowed only once |
 
 This will:
 
 1. Create the directory
 2. Initialize git
 3. Add the remote origin
-4. Add the project to `.gogo`
-5. Add the path to `.gitignore`
+4. Add the project to `.gogo`, or to the file chosen with `--local` or `-f`
+5. Add the path to `.gitignore` if that file exists, or to `.git/info/exclude` for a `.gogo.local` project
 
 ---
 
@@ -725,17 +745,23 @@ gogo project import existing-folder
 
 # Register without cloning (clone later with gogo git update)
 gogo project import api git@github.com:org/api.git --no-clone
+
+# Register in your personal .gogo.local, or in another overlay
+gogo project import tools/mine git@github.com:me/mine.git --local
+gogo project import infra git@github.com:org/infra.git -f .gogo.devops
 ```
 
-| Option       | Description                                 |
-| ------------ | ------------------------------------------- |
-| `--no-clone` | Register project in `.gogo` without cloning |
+| Option              | Description                                                                |
+| ------------------- | -------------------------------------------------------------------------- |
+| `--no-clone`        | Register the project without cloning                                       |
+| `--local`           | Register the project in `.gogo.local` instead of `.gogo`                   |
+| `-f, --file <file>` | Register the project in this overlay instead of `.gogo`; allowed only once |
 
 This will:
 
 1. Clone the repository (if URL provided and directory doesn't exist, unless `--no-clone`)
-2. Add the project to `.gogo`
-3. Add the path to `.gitignore` (unless `--no-clone`)
+2. Add the project to `.gogo`, or to the file chosen with `--local` or `-f`
+3. Add the path to `.gitignore`, or to `.git/info/exclude` for a `.gogo.local` project
 
 ---
 

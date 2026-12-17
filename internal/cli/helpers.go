@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -231,7 +232,7 @@ func resolveLoopOptions(cmd *cobra.Command, cfg config.MetaConfig) (loop.Options
 func syncLocalExcludes(metaDir string, localProjects map[string]string) error {
 	paths := make([]string, 0, len(localProjects))
 	for p := range localProjects {
-		paths = append(paths, p)
+		paths = append(paths, filepath.Clean(p)) // git matches no pattern that starts with "./"
 	}
 	changed, err := config.SyncGitExcludeManagedBlock(metaDir, paths)
 	if err != nil {

@@ -338,7 +338,7 @@ func IsSafeProjectPath(p string) bool {
 // Validate checks the rules of a MetaConfig that need logic rather than shape.
 // Types, required keys and value ranges are defined by gogo.schema.json, which
 // every config passes before it gets here: files when they are parsed, configs
-// built in memory when WriteMetaConfig serializes them. A group without
+// built in memory when WriteConfigFile serializes them. A group without
 // members stays here because yaml.v4 drops null list items only after the
 // schema has counted them.
 func Validate(config MetaConfig) error {
@@ -405,7 +405,7 @@ func ValidateReferences(config MetaConfig, alsoKnown ...MetaConfig) []error {
 
 	for _, name := range GetGroupNames(config) {
 		for _, path := range config.Groups[name] {
-			if _, ok := lookupProject(known, path); !ok {
+			if _, ok := LookupProject(known, path); !ok {
 				problems = append(problems, fmt.Errorf("group %q: unknown project %q", name, path))
 			}
 		}
@@ -563,6 +563,20 @@ func ReadOverlayConfig(filePath string) (*MetaConfig, error) {
 	return config, nil
 }
 
+// ReadLocalOverlay reads the .gogo.local file that is auto-merged into the
+// primary config at metaPath. It returns nil when there is none, and refuses a
+// file owned by another user, since the user did not name it.
+func ReadLocalOverlay(metaPath string) (*MetaConfig, error) {
+	localPath := filepath.Join(filepath.Dir(metaPath), LocalFilenameForPrimary(filepath.Base(metaPath)))
+	if !FileExists(localPath) {
+		return nil, nil
+	}
+	if err := requireOwnedConfig(localPath); err != nil {
+		return nil, err
+	}
+	return ReadOverlayConfig(localPath)
+}
+
 // ReadMetaConfig reads the .gogo config file and applies overlay files.
 func ReadMetaConfig(cwd string, extraOverlayFiles []string) (*MetaConfigResult, error) {
 	metaPath, err := FindMetaFileUp(cwd)
@@ -610,15 +624,11 @@ func ReadMetaConfig(cwd string, extraOverlayFiles []string) (*MetaConfigResult, 
 					"Local overlay %s exists but will not be merged (format differs from the primary config)", name))
 			}
 		}
-		localPath := filepath.Join(metaDir, localName)
-		if FileExists(localPath) {
-			if err := requireOwnedConfig(localPath); err != nil {
-				return nil, err
-			}
-			localConfig, err := ReadOverlayConfig(localPath)
-			if err != nil {
-				return nil, err
-			}
+		localConfig, err := ReadLocalOverlay(metaPath)
+		if err != nil {
+			return nil, err
+		}
+		if localConfig != nil {
 			localProjects = localConfig.Projects
 			*config = MergeConfigs(*config, *localConfig)
 			appliedOverlays = append(appliedOverlays, AppliedOverlay{Name: localName, Local: true})
@@ -657,10 +667,16 @@ func ReadMetaConfig(cwd string, extraOverlayFiles []string) (*MetaConfigResult, 
 	}, nil
 }
 
-// WriteMetaConfig writes a config file in the specified format. The
-// serialized content passes the same checks as a config that is read, so gogo
-// never writes a file it would refuse to load.
+// WriteMetaConfig writes the primary config file of dir in the given format.
 func WriteMetaConfig(dir string, config MetaConfig, format ConfigFormat) error {
+	return WriteConfigFile(filepath.Join(dir, FilenameForFormat(format)), config)
+}
+
+// WriteConfigFile writes a config to path, in the format its extension stands
+// for. The serialized content passes the same checks as a config that is read,
+// so gogo never writes a file it would refuse to load.
+func WriteConfigFile(path string, config MetaConfig) error {
+	format := DetectFormat(path)
 	content, err := serializeContent(&config, format)
 	if err != nil {
 		return fmt.Errorf("failed to serialize config: %w", err)
@@ -671,11 +687,7 @@ func WriteMetaConfig(dir string, config MetaConfig, format ConfigFormat) error {
 	if err := Validate(config); err != nil {
 		return err
 	}
-
-	filename := FilenameForFormat(format)
-	metaPath := filepath.Join(dir, filename)
-
-	return os.WriteFile(metaPath, content, 0o644)
+	return os.WriteFile(path, content, 0o644)
 }
 
 // MergeConfigs merges an overlay config into a base config. The execution
@@ -827,10 +839,10 @@ func RemoveProject(config MetaConfig, path string) MetaConfig {
 	}
 }
 
-// lookupProject resolves a project reference to its canonical key in
+// LookupProject resolves a project reference to its canonical key in
 // config.Projects. It matches the key verbatim first and falls back to a
 // path-cleaned comparison, so "./api" also finds the project "api".
-func lookupProject(config MetaConfig, path string) (string, bool) {
+func LookupProject(config MetaConfig, path string) (string, bool) {
 	if _, ok := config.Projects[path]; ok {
 		return path, true
 	}
@@ -870,7 +882,7 @@ func ResolveGroups(config MetaConfig, names []string) ([]string, error) {
 			return nil, fmt.Errorf("unknown group %q. Available groups: %s", name, strings.Join(defined, ", "))
 		}
 		for _, member := range members {
-			key, ok := lookupProject(config, member)
+			key, ok := LookupProject(config, member)
 			if !ok {
 				return nil, fmt.Errorf("group %q: unknown project %q", name, member)
 			}

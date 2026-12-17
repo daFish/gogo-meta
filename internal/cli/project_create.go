@@ -13,12 +13,15 @@ import (
 )
 
 func newProjectCreateCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "create <folder> <url>",
 		Short: "Create a new project",
+		Long:  "Create a new project.\n\n" + projectTargetHelp,
 		Args:  cobra.ExactArgs(2),
 		RunE:  runProjectCreate,
 	}
+	addProjectTargetFlags(cmd)
+	return cmd
 }
 
 func runProjectCreate(cmd *cobra.Command, args []string) error {
@@ -41,6 +44,15 @@ func runProjectCreate(cmd *cobra.Command, args []string) error {
 	projectDir := filepath.Join(metaDir, folder)
 	if _, err := os.Stat(projectDir); err == nil {
 		return fmt.Errorf("directory %q already exists", folder)
+	}
+
+	target, err := resolveProjectTarget(cmd, metaDir)
+	if err != nil {
+		return err
+	}
+	projectPath, err := target.prepare(folder, url)
+	if err != nil {
+		return err
 	}
 
 	output.Info(fmt.Sprintf("Creating new project: %s", folder))
@@ -68,16 +80,24 @@ func runProjectCreate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to add remote: %s", remoteResult.Stderr)
 	}
 
-	configResult, err := config.ReadMetaConfig(metaDir, []string{})
-	if err != nil {
+	if err := target.register(projectPath, url); err != nil {
 		return err
 	}
 
-	updatedConfig := config.AddProject(configResult.Config, folder, url)
-	if err := config.WriteMetaConfig(metaDir, updatedConfig, configResult.Format); err != nil {
-		return err
+	if target.isLocal() {
+		if err := target.ignore(projectPath); err != nil {
+			return err
+		}
+	} else {
+		appendToExistingGitignore(metaDir, folder)
 	}
 
+	output.Success(fmt.Sprintf("Created project %q", folder))
+	output.Info(fmt.Sprintf("Repository initialized with remote: %s", url))
+	return nil
+}
+
+func appendToExistingGitignore(metaDir, folder string) {
 	gitignorePath := filepath.Join(metaDir, ".gitignore")
 	if _, err := os.Stat(gitignorePath); err == nil {
 		f, err := os.OpenFile(gitignorePath, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -87,8 +107,4 @@ func runProjectCreate(cmd *cobra.Command, args []string) error {
 			output.Info(fmt.Sprintf("Added %s to .gitignore", folder))
 		}
 	}
-
-	output.Success(fmt.Sprintf("Created project %q", folder))
-	output.Info(fmt.Sprintf("Repository initialized with remote: %s", url))
-	return nil
 }
