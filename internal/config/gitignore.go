@@ -23,6 +23,12 @@ func appendUniqueLine(path, entry string) (bool, error) {
 		}
 	}
 
+	return true, appendLine(path, content, entry)
+}
+
+// appendLine adds entry as a line of its own to the file at path, which holds
+// content.
+func appendLine(path string, content []byte, entry string) error {
 	suffix := ""
 	if len(content) > 0 && !strings.HasSuffix(string(content), "\n") {
 		suffix = "\n"
@@ -30,14 +36,12 @@ func appendUniqueLine(path, entry string) (bool, error) {
 
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer func() { _ = f.Close() }()
 
-	if _, err := f.WriteString(suffix + entry + "\n"); err != nil {
-		return false, err
-	}
-	return true, nil
+	_, err = f.WriteString(suffix + entry + "\n")
+	return err
 }
 
 func removeLine(path, entry string) (bool, error) {

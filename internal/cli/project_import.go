@@ -16,10 +16,12 @@ func newProjectImportCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "import <folder> [url]",
 		Short: "Import an existing project",
+		Long:  "Import an existing project.\n\n" + projectTargetHelp,
 		Args:  cobra.RangeArgs(1, 2),
 		RunE:  runProjectImport,
 	}
 	cmd.Flags().Bool("no-clone", false, "Register project without cloning")
+	addProjectTargetFlags(cmd)
 	return cmd
 }
 
@@ -45,6 +47,12 @@ func runProjectImport(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	target, err := resolveProjectTarget(cmd, metaDir)
+	if err != nil {
+		return err
+	}
+
+	var projectPath string
 	projectDir := filepath.Join(metaDir, folder)
 	noClone, _ := cmd.Flags().GetBool("no-clone")
 
@@ -74,13 +82,11 @@ func runProjectImport(cmd *cobra.Command, args []string) error {
 			output.Info(fmt.Sprintf("Provided: %s", url))
 		}
 
-		configResult, err := config.ReadMetaConfig(metaDir, []string{})
+		projectPath, err = target.prepare(folder, finalURL)
 		if err != nil {
 			return err
 		}
-
-		updatedConfig := config.AddProject(configResult.Config, folder, finalURL)
-		if err := config.WriteMetaConfig(metaDir, updatedConfig, configResult.Format); err != nil {
+		if err := target.register(projectPath, finalURL); err != nil {
 			return err
 		}
 
@@ -92,24 +98,20 @@ func runProjectImport(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("URL is required when importing a non-existent project")
 		}
 
+		projectPath, err = target.prepare(folder, url)
+		if err != nil {
+			return err
+		}
+
 		if noClone {
-			configResult, err := config.ReadMetaConfig(metaDir, []string{})
-			if err != nil {
-				return err
-			}
-			updatedConfig := config.AddProject(configResult.Config, folder, url)
-			if err := config.WriteMetaConfig(metaDir, updatedConfig, configResult.Format); err != nil {
-				return err
-			}
-			added, _ := config.AddToGitignore(metaDir, folder)
-			if err := ensureLocalConfigIgnored(metaDir); err != nil {
+			if err := target.register(projectPath, url); err != nil {
 				return err
 			}
 			output.Success(fmt.Sprintf("Registered project %q (not cloned)", folder))
-			if added {
-				output.Info(fmt.Sprintf("Added %s to .gitignore", folder))
+			if err := target.ignore(projectPath); err != nil {
+				return err
 			}
-			output.Info(cloneLaterHint)
+			output.Info(target.cloneLaterHint())
 			return nil
 		}
 
@@ -128,25 +130,12 @@ func runProjectImport(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to clone repository: %s", cloneResult.Stderr)
 		}
 
-		configResult, err := config.ReadMetaConfig(metaDir, []string{})
-		if err != nil {
-			return err
-		}
-		updatedConfig := config.AddProject(configResult.Config, folder, url)
-		if err := config.WriteMetaConfig(metaDir, updatedConfig, configResult.Format); err != nil {
+		if err := target.register(projectPath, url); err != nil {
 			return err
 		}
 
 		output.Success(fmt.Sprintf("Imported project %q", folder))
 	}
 
-	added, _ := config.AddToGitignore(metaDir, folder)
-	if err := ensureLocalConfigIgnored(metaDir); err != nil {
-		return err
-	}
-	if added {
-		output.Info(fmt.Sprintf("Added %s to .gitignore", folder))
-	}
-
-	return nil
+	return target.ignore(projectPath)
 }

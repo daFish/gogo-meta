@@ -20,12 +20,10 @@ const (
 // and submodules use a `.git` *file*; resolve via `git rev-parse --git-path info/exclude`
 // in the CLI layer if those must be supported.
 func SyncGitExcludeManagedBlock(metaDir string, entries []string) (bool, error) {
-	gitDir := filepath.Join(metaDir, ".git")
-	fi, err := os.Stat(gitDir)
-	if err != nil || !fi.IsDir() {
-		return false, nil //nolint:nilerr // absent/file .git → nothing to do
+	excludePath, ok := gitExcludePath(metaDir)
+	if !ok {
+		return false, nil
 	}
-	excludePath := filepath.Join(gitDir, "info", "exclude")
 
 	var original string
 	if FileExists(excludePath) {
@@ -44,9 +42,7 @@ func SyncGitExcludeManagedBlock(metaDir string, entries []string) (bool, error) 
 
 	kept, ok := stripManagedBlock(original)
 	if !ok {
-		return false, fmt.Errorf(
-			"%s: gogo-meta managed block header found without its footer line (%q) — file left untouched, restore the footer or remove the block manually",
-			excludePath, gitExcludeManagedFooter)
+		return false, unclosedBlockError(excludePath)
 	}
 
 	result := assembleExclude(kept, uniq)
@@ -54,10 +50,56 @@ func SyncGitExcludeManagedBlock(metaDir string, entries []string) (bool, error) 
 		return false, nil
 	}
 
-	if err := os.MkdirAll(filepath.Join(gitDir, "info"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
 		return false, err
 	}
 	return true, os.WriteFile(excludePath, []byte(result), 0o644) // #nosec G306
+}
+
+// AddToGitExclude adds an entry to <metaDir>/.git/info/exclude, outside the
+// managed block, so that SyncGitExcludeManagedBlock never prunes it. Returns
+// true if the entry was added, false if it already existed outside the block or
+// .git is not a directory.
+func AddToGitExclude(metaDir, entry string) (bool, error) {
+	excludePath, ok := gitExcludePath(metaDir)
+	if !ok {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		return false, err
+	}
+	if !FileExists(excludePath) {
+		return appendUniqueLine(excludePath, entry)
+	}
+
+	content, err := os.ReadFile(excludePath)
+	if err != nil {
+		return false, err
+	}
+	kept, ok := stripManagedBlock(string(content))
+	if !ok {
+		return false, unclosedBlockError(excludePath)
+	}
+	for _, line := range kept {
+		if strings.TrimSpace(line) == entry {
+			return false, nil
+		}
+	}
+	return true, appendLine(excludePath, content, entry)
+}
+
+func unclosedBlockError(excludePath string) error {
+	return fmt.Errorf(
+		"%s: gogo-meta managed block header found without its footer line (%q) — file left untouched, restore the footer or remove the block manually",
+		excludePath, gitExcludeManagedFooter)
+}
+
+func gitExcludePath(metaDir string) (string, bool) {
+	gitDir := filepath.Join(metaDir, ".git")
+	if info, err := os.Stat(gitDir); err != nil || !info.IsDir() {
+		return "", false
+	}
+	return filepath.Join(gitDir, "info", "exclude"), true
 }
 
 func stripManagedBlock(content string) (out []string, ok bool) {
