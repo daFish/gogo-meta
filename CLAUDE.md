@@ -31,8 +31,10 @@ internal/
 │   ├── run.go             # gogo run
 │   ├── validate.go        # gogo validate
 │   ├── migrate.go         # gogo migrate
-│   ├── update.go          # gogo update (move + clone + fast-forward)
-│   ├── clone.go           # shared clone phase (gogo update, gogo git update)
+│   ├── update.go          # gogo update, and the move + clone + per-project pipeline shared with gogo sync
+│   ├── sync.go            # gogo sync (update the default branch, return, optionally rebase)
+│   ├── lock.go            # lock on a git directory, so that two gogo sync runs take turns
+│   ├── clone.go           # shared clone phase (gogo update, gogo sync, gogo git update)
 │   ├── hints.go           # shared user-facing hints
 │   ├── git.go             # gogo git (parent command)
 │   ├── git_clone.go       # gogo git clone
@@ -65,8 +67,14 @@ internal/
 │   ├── filter.go          # Include/exclude filtering
 │   └── filter_test.go
 ├── gitstate/
-│   ├── gitstate.go        # porcelain=v2 inspection, fetch, ahead/behind, --ff-only
+│   ├── gitstate.go        # porcelain=v2 inspection, default branch, fetch, ahead/behind, --ff-only
 │   └── gitstate_test.go
+├── gitwork/
+│   ├── gitwork.go         # branch switching, fast-forward, rebase (the mutating half of gitstate)
+│   ├── gitwork_test.go
+│   ├── stash.go           # stash and unstash, and what only a kept entry still has
+│   ├── losses.go          # what git would destroy without saying so, undoing half-done steps
+│   └── losses_test.go
 ├── loop/
 │   ├── loop.go            # Sequential + parallel orchestration (output in config order), RunEach worker pool
 │   └── loop_test.go
@@ -103,6 +111,7 @@ gogo exec --group foo "<command>"  # Restrict to the projects of group foo
 gogo run [name]                    # Run predefined command from .gogo
 gogo validate                      # Validate config file(s)
 gogo update [--dry-run]            # Converge working copy: move + clone + fast-forward
+gogo sync [--dry-run] [--rebase]   # Like update, but for the default branch; keeps branch and local changes
 gogo migrate [--dry-run]           # Move/rename working-copy dirs to match config
 gogo git clone <url>               # Clone meta + children
 gogo git update                    # Clone missing repos
@@ -163,6 +172,9 @@ Precedence: `.gogo` > `.gogo.yaml` > `.gogo.yml`.
   "execution": {
     "mode": "parallel",
     "concurrency": 4
+  },
+  "sync": {
+    "rebase": false
   }
 }
 ```
@@ -189,6 +201,8 @@ commands:
 execution:
   mode: parallel
   concurrency: 4
+sync:
+  rebase: false
 ```
 
 ### Groups
@@ -215,8 +229,9 @@ independently, each from the first source that sets it: `--parallel` /
 `--sequential` / `--concurrency`, then `commands.<name>` (`gogo run` only), then
 the merged config's `execution` block, then the built-in default. A flag counts
 only when it was passed (`Changed`), so loop commands load the config before
-resolving. `MergeConfigs` merges `execution` key by key. `gogo git commit`
-ignores all three flags and always runs sequentially.
+resolving. `MergeConfigs` merges `execution` and `sync` key by key.
+`gogo git commit` ignores all three flags and always runs sequentially;
+`gogo sync` serializes only its rebases. Both can prompt for commit signing.
 
 A parallel `loop.Loop` prints each project's block once that project and every
 earlier one are done, so the output matches a sequential run; anything printed
@@ -224,22 +239,67 @@ while an `output.Progress` line is shown goes through `Progress.Print`.
 
 ### Converging the working copy
 
-`gogo update` is the one command that makes the working copy match the config:
-it moves projects checked out at another path, clones the missing ones, and
-fast-forwards the rest. `gogo migrate` and `gogo git update` remain as the
-single-purpose primitives it is composed from.
+`gogo update` makes the working copy match the config: it moves projects checked
+out at another path, clones the missing ones, and fast-forwards the rest.
+`gogo migrate` and `gogo git update` remain as the single-purpose primitives it
+is composed from. `gogo sync` runs the same pipeline with another per-project
+phase (see below).
 
 The three phases share `planMigration` (`internal/cli/migrate.go`), which buckets
 every selected project into `present`, `moves`, `missing`, `ambiguous` or
 `conflicts`. Remotes are matched through `giturl.Canonical` (ssh/https, `.git`
 suffix, trailing slash, host case), never as raw strings; the configured URL
 is still what `git clone` receives. A project belongs to exactly one bucket and is reported exactly
-once: `runUpdate` carries a mutable pull set through the phases rather than
+once: `converge` carries a mutable pull set through the phases rather than
 re-planning from disk after the moves, since a re-plan would reclassify projects
 an earlier phase already reported.
 
-The pull phase never merges, rebases, stashes or switches branches. It reads
-`git status --porcelain=v2 --branch` through `internal/gitstate` — machine
-output, because git localizes its prose and the executor cannot pin `LC_ALL` —
-then fetches and advances with `git merge --ff-only @{u}`. A dirty working tree
-is not a gate; git's own refusal is what guards it.
+The pull phase of `gogo update` never merges, rebases, stashes or switches
+branches. It reads `git status --porcelain=v2 --branch` through
+`internal/gitstate` — machine output, because git localizes its prose and the
+executor cannot pin `LC_ALL` — then fetches and advances with
+`git merge --ff-only @{u}`. A dirty working tree is not a gate; git's own refusal
+is what guards it.
+
+What `gogo sync` reports beyond `gogo update` (`pullStrategy.reportsLess`) is kept
+out of the latter on purpose, so that its output stays the same.
+
+### Syncing the default branch
+
+`gogo sync` (`internal/cli/sync.go`) passes its own per-project function into the
+pipeline of `update.go`; planning, moving, cloning and reporting are shared, so a
+change there affects both commands. Per project it stashes, switches to the
+default branch, fast-forwards it to `origin/<default>`, returns, optionally
+rebases the working branch, and unstashes. `--rebase` beats `sync.rebase`, which
+beats the default (off).
+
+Rules that must not be broken:
+
+- `internal/gitstate` never stashes, rebases or switches branches; that belongs in
+  `internal/gitwork`. `gogo update` uses `gitstate` only.
+- The state git leaves behind decides, not messages, and not an exit code alone:
+  `git stash push` exits 0 when it saved nothing, and a failing `post-checkout`
+  hook makes a completed switch exit non-zero. A stash is popped by its id, never
+  as "the latest entry", and a printed next step relies on the latest entry only
+  when `gitwork.OwnsLatestStash` says so.
+- A stash entry is only dropped when everything in it is back. `gitwork.Unstash`
+  otherwise returns a `KeptError` that lists what only the entry has, and the next
+  step names those files before it says `git stash drop`.
+- What git destroys without saying so is looked for beforehand: `CheckStash` before
+  a stash, `CheckRebase` before a rebase. A switch or fast-forward that stopped
+  half-way is undone, but only files that are exactly as in its target are touched.
+- All checks, the fetch and the comparison come before the first change. From that
+  change on (the stash, or the switch when the tree is clean) everything runs under
+  `context.WithoutCancel`, so nothing is cancellable and Ctrl-C or SIGHUP cannot
+  strand a stash.
+- Everything from the first inspection on happens under the lock of the repository
+  (`lockRepository`), which worktrees and other gogo processes share.
+- Every failure after the stash still returns and unstashes, unless the return
+  failed or a rebase is still in progress: then the stash is kept, not applied.
+- A rebase only runs after the guarded switch to the default branch succeeded, even
+  when that branch has nothing to update: `git switch --no-overwrite-ignore`
+  refuses to overwrite ignored files, `git rebase` has no such option.
+- The default branch comes from `origin/HEAD`, or from asking origin when nothing
+  is recorded. It is never guessed.
+- The function given to `loop.RunEach` never returns an error, which would cancel
+  the other projects.

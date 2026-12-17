@@ -216,7 +216,7 @@ func TestValidateReportsSchemaProblemsPerFile(t *testing.T) {
 	for _, line := range []string{
 		`.gogo commands.build.concurrency: must be >= 1 (got 0)`,
 		`.gogo commands.test: unknown key "parallell" (allowed: cmd, description, parallel, concurrency, groups, includeOnly, excludeOnly, includePattern, excludePattern)`,
-		`.gogo.local unknown key "group" (allowed: $schema, projects, ignore, groups, commands, execution)`,
+		`.gogo.local unknown key "group" (allowed: $schema, projects, ignore, groups, commands, execution, sync)`,
 	} {
 		assert.Equal(t, 1, strings.Count(out, line), "expected exactly one %q in:\n%s", line, out)
 	}
@@ -273,7 +273,7 @@ func TestValidateReportsExecutionTypos(t *testing.T) {
 		{
 			name:  "misspelled block name in .gogo.local",
 			files: map[string]string{".gogo": validPrimary, ".gogo.local": `{"executoin":{"mode":"sequential"}}`},
-			want:  `.gogo.local unknown key "executoin" (allowed: $schema, projects, ignore, groups, commands, execution)`,
+			want:  `.gogo.local unknown key "executoin" (allowed: $schema, projects, ignore, groups, commands, execution, sync)`,
 		},
 	}
 
