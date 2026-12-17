@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -31,9 +33,19 @@ func CheckStash(ctx context.Context, ex executor.Executor, dir string) error {
 // checkHiddenChanges looks for changes to files marked --assume-unchanged. A
 // stash does not save them, and then resets the files.
 func checkHiddenChanges(ctx context.Context, ex executor.Executor, dir string) error {
+	hidden, err := hiddenChange(ctx, ex, dir)
+	if err != nil || hidden == "" {
+		return err
+	}
+	return fmt.Errorf(`stashing would discard the changes to %s, which --assume-unchanged hides — mark it with "git update-index --skip-worktree" instead`, hidden)
+}
+
+// hiddenChange returns a changed file that is marked --assume-unchanged, or an
+// empty string. git status does not show it, so the tree can look clean.
+func hiddenChange(ctx context.Context, ex executor.Executor, dir string) (string, error) {
 	files, err := names(ctx, ex, dir, nil, "ls-files", "-v", "-z")
 	if err != nil {
-		return err
+		return "", err
 	}
 	var marked []string
 	for _, file := range files {
@@ -44,17 +56,17 @@ func checkHiddenChanges(ctx context.Context, ex executor.Executor, dir string) e
 		}
 	}
 	if len(marked) == 0 {
-		return nil
+		return "", nil
 	}
 
 	changed, err := changesIgnoringMarks(ctx, ex, dir)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if hidden := intersect(marked, changed); len(hidden) > 0 {
-		return fmt.Errorf(`stashing would discard the changes to %s, which --assume-unchanged hides — mark it with "git update-index --skip-worktree" instead`, hidden[0])
+		return hidden[0], nil
 	}
-	return nil
+	return "", nil
 }
 
 // changesIgnoringMarks lists the changed files of dir whether or not they are
@@ -94,11 +106,12 @@ func copyFile(target, source string) error {
 	return errors.Join(err, to.Close())
 }
 
-// checkReplacedFiles looks for ignored files in the place of tracked ones: in a
-// directory that replaced a file, or a file that replaced a directory. A stash
-// puts the tracked files back and deletes what is in the way.
+// checkReplacedFiles looks for ignored files and repositories in the place of
+// tracked files: in a directory that replaced a file, or a file that replaced a
+// directory. A stash puts the tracked files back and deletes what is in the way.
 func checkReplacedFiles(ctx context.Context, ex executor.Executor, dir string) error {
-	gone, err := names(ctx, ex, dir, nil, "diff-index", "--name-only", "--no-renames", "--diff-filter=D", "-z", "HEAD")
+	// A repository in the place of a file is a change of type, not a deletion.
+	gone, err := names(ctx, ex, dir, nil, "diff-index", "--name-only", "--no-renames", "--diff-filter=DT", "-z", "HEAD")
 	if err != nil {
 		return err
 	}
@@ -114,10 +127,37 @@ func checkReplacedFiles(ctx context.Context, ex executor.Executor, dir string) e
 		return nil
 	}
 	ignored, err := names(ctx, ex, dir, nil, query...)
-	if err != nil || len(ignored) == 0 {
+	if err != nil {
 		return err
 	}
-	return fmt.Errorf("stashing would delete %s, which is ignored and in the place of a tracked file — move it away first", ignored[0])
+	if len(ignored) > 0 {
+		return fmt.Errorf("stashing would delete %s, which is ignored and in the place of a tracked file — move it away first", ignored[0])
+	}
+	for place := range seen {
+		repository, err := findRepository(dir, place)
+		if err != nil {
+			return err
+		}
+		if repository != "" {
+			return fmt.Errorf("stashing would delete the repository %s, which is in the place of a tracked file — move it away first", repository)
+		}
+	}
+	return nil
+}
+
+// findRepository returns the first git repository at or below a path of dir, or
+// an empty string.
+func findRepository(dir, path string) (repository string, err error) {
+	err = filepath.WalkDir(filepath.Join(dir, path), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.Name() != ".git" {
+			return err
+		}
+		if repository, err = filepath.Rel(dir, filepath.Dir(path)); err != nil {
+			return err
+		}
+		return filepath.SkipAll
+	})
+	return repository, err
 }
 
 // replacement returns what is on disk where a file that is gone should be: a
@@ -176,32 +216,55 @@ func untrackedFiles(ctx context.Context, ex executor.Executor, dir string) ([]st
 	return files, nil
 }
 
-// PrivateFiles are untracked files that not everybody may read, such as keys.
+// PrivateFiles are untracked files that not everybody may read, such as keys, and
+// directories of untracked files that not everybody may enter. The keys are
+// paths relative to the project.
 type PrivateFiles map[string]fs.FileMode
 
 // FindPrivateFiles returns the private files of dir. A stash saves nothing of
-// their permissions but the executable bit.
+// the permissions of files but the executable bit, and nothing of those of
+// directories.
 func FindPrivateFiles(ctx context.Context, ex executor.Executor, dir string) (PrivateFiles, error) {
 	untracked, err := untrackedFiles(ctx, ex, dir)
 	if err != nil {
 		return nil, err
 	}
 	private := PrivateFiles{}
+	seen := map[string]bool{}
 	for _, name := range untracked {
-		path := filepath.Join(dir, name)
-		const readableByAll = 0o044
-		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Mode()&readableByAll != readableByAll {
-			private[path] = info.Mode().Perm()
+		private.add(dir, name)
+		for parent := filepath.Dir(name); parent != "." && !seen[parent]; parent = filepath.Dir(parent) {
+			seen[parent] = true
+			private.add(dir, parent)
 		}
 	}
 	return private, nil
 }
 
-// Protect gives the files that are there the permissions they had.
-func (p PrivateFiles) Protect() error {
+func (p PrivateFiles) add(dir, name string) {
+	info, err := os.Lstat(filepath.Join(dir, name))
+	if err != nil || !info.IsDir() && !info.Mode().IsRegular() {
+		return
+	}
+	open := fs.FileMode(0o044)
+	if info.IsDir() {
+		open = 0o055
+	}
+	if info.Mode()&open != open {
+		p[name] = info.Mode()
+	}
+}
+
+// Names lists the private files, each directory before what is in it.
+func (p PrivateFiles) Names() []string { return slices.Sorted(maps.Keys(p)) }
+
+// Protect gives the private files that are in dir the permissions they had.
+func (p PrivateFiles) Protect(dir string) error {
 	var failures []error
-	for path, mode := range p {
-		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+	// A directory comes after what is in it, because it may become read-only.
+	for _, name := range slices.Backward(p.Names()) {
+		path, mode := filepath.Join(dir, name), p[name]
+		if info, err := os.Lstat(path); err != nil || info.Mode().Type() != mode.Type() {
 			continue
 		}
 		if err := os.Chmod(path, mode); err != nil {
@@ -213,17 +276,21 @@ func (p PrivateFiles) Protect() error {
 
 // CheckRebase returns an error when rebasing the current branch of dir onto ref
 // would lose something without a conflict: changes that were made in a merge
-// commit, which git leaves out, or an ignored file that a commit of the branch
-// has as well, which git overwrites. ref itself is not looked at; switching to
+// commit, which git leaves out, changes that --assume-unchanged hides, which git
+// discards when the rebase is aborted, or an ignored file that a commit of the
+// branch has as well, which git overwrites. ref itself is not looked at; switching to
 // it first is what protects the files it tracks.
 func CheckRebase(ctx context.Context, ex executor.Executor, dir, ref string) (loss, err error) {
 	commits := ref + "..HEAD"
-	madeInMerges, err := output(ctx, ex, dir, nil, "log", "--no-show-signature", "--format=", "--merges", "--cc", "--no-ext-diff", "--no-textconv", commits, "--")
+	if loss, err := checkMerges(ctx, ex, dir, commits); loss != nil || err != nil {
+		return loss, err
+	}
+	hidden, err := hiddenChange(ctx, ex, dir)
 	if err != nil {
 		return nil, err
 	}
-	if madeInMerges != "" {
-		return errors.New("a merge commit on it has changes of its own, which would be dropped"), nil
+	if hidden != "" {
+		return fmt.Errorf("undoing it would discard the changes to %s, which --assume-unchanged hides", hidden), nil
 	}
 
 	replayed, err := names(ctx, ex, dir, nil, "log", "--no-show-signature", "--format=", "--name-only", "--no-renames", "-z", commits, "--")
@@ -244,6 +311,34 @@ func CheckRebase(ctx context.Context, ex executor.Executor, dir, ref string) (lo
 	return nil, nil
 }
 
+// checkMerges returns a loss when a merge among the commits is anything else than
+// what git makes of its parents. Comparing it with the parents is not enough: a
+// merge that drops a file, or takes one side as it is, equals one of them there.
+func checkMerges(ctx context.Context, ex executor.Executor, dir, commits string) (loss, err error) {
+	merge, err := output(ctx, ex, dir, nil, "rev-list", "--merges", "--max-count=1", commits, "--")
+	if err != nil || merge == "" {
+		return nil, err
+	}
+	octopus, err := output(ctx, ex, dir, nil, "rev-list", "--min-parents=3", "--max-count=1", commits, "--")
+	if err != nil {
+		return nil, err
+	}
+	if octopus != "" {
+		return errors.New("a merge commit on it has more than two parents, and changes of its own would be dropped"), nil
+	}
+	// Needs git 2.35.
+	own, err := output(ctx, ex, dir, nil, "log", "--no-show-signature", "--format=", "--merges", "--remerge-diff", "--no-ext-diff", "--no-textconv", commits, "--")
+	switch {
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case err != nil:
+		return fmt.Errorf("cannot tell whether a merge commit on it has changes of its own: %w", err), nil
+	case own != "":
+		return errors.New("a merge commit on it has changes of its own, which would be dropped"), nil
+	}
+	return nil, nil
+}
+
 // overwrites reports whether checking out file destroys something ignored. A
 // directory that is ignored as a whole ends in a slash.
 func overwrites(dir, file, ignored string) bool {
@@ -260,15 +355,39 @@ func overwrites(dir, file, ignored string) bool {
 	return err == nil
 }
 
+// presentFiles lists what is already there of the files that ref adds to HEAD.
+// git did not write those, even if they are the same as in ref.
+func presentFiles(ctx context.Context, ex executor.Executor, dir, ref string) ([]string, error) {
+	if exist, err := bothExist(ctx, ex, dir, ref); err != nil || !exist {
+		return nil, err
+	}
+	added, err := names(ctx, ex, dir, nil, "diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=A", "-z", "HEAD", ref)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(added, func(name string) bool {
+		_, err := os.Lstat(filepath.Join(dir, name))
+		return err != nil
+	}), nil
+}
+
+// bothExist reports whether HEAD and ref can be compared.
+func bothExist(ctx context.Context, ex executor.Executor, dir, ref string) (bool, error) {
+	for _, needed := range []string{"HEAD", ref} {
+		if exists, err := gitstate.RefExists(ctx, ex, dir, needed); err != nil || !exists {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // undoPartial puts back what a switch or fast-forward to ref did to a clean
 // working tree before it failed. git writes the files first and moves HEAD
 // last, and a lock, a hook or a filter can stop it in between. Only files that
-// are now exactly as in ref are touched.
-func undoPartial(ctx context.Context, ex executor.Executor, dir, ref string) error {
-	for _, needed := range []string{"HEAD", ref} {
-		if exists, err := gitstate.RefExists(ctx, ex, dir, needed); err != nil || !exists {
-			return err
-		}
+// are now exactly as in ref are touched, and none that were there before.
+func undoPartial(ctx context.Context, ex executor.Executor, dir, ref string, before []string) error {
+	if exist, err := bothExist(ctx, ex, dir, ref); err != nil || !exist {
+		return err
 	}
 	touched, err := names(ctx, ex, dir, nil, "diff-tree", "-r", "--name-only", "--no-renames", "-z", "HEAD", ref)
 	if err != nil {
@@ -282,7 +401,7 @@ func undoPartial(ctx context.Context, ex executor.Executor, dir, ref string) err
 	if err != nil {
 		return err
 	}
-	tracked, added := intersect(touched, changed), intersect(touched, untracked)
+	tracked, added := intersect(touched, changed), without(intersect(touched, untracked), before)
 	if len(tracked)+len(added) == 0 {
 		return nil
 	}

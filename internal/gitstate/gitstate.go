@@ -191,17 +191,39 @@ type Checkout struct {
 // CheckoutOf looks up a local branch. Only one worktree of a repository can
 // have it checked out.
 func CheckoutOf(ctx context.Context, ex executor.Executor, dir, branch string) (Checkout, error) {
-	result, err := ex.ExecuteArgs(ctx, "git", []string{"for-each-ref", "--format=%(objectname) %(worktreepath)", BranchRef(branch)}, executor.Options{Cwd: dir})
+	ref := BranchRef(branch)
+	found, err := ex.ExecuteArgs(ctx, "git", []string{"for-each-ref", "--format=%(objectname)", ref}, executor.Options{Cwd: dir})
 	if err != nil {
 		return Checkout{}, err
 	}
-	if result.ExitCode != 0 {
-		return Checkout{}, fmt.Errorf("git for-each-ref failed: %s", FirstLine(result.Stderr))
+	if found.ExitCode != 0 {
+		return Checkout{}, fmt.Errorf("git for-each-ref failed: %s", FirstLine(found.Stderr))
+	}
+	worktrees, err := ex.ExecuteArgs(ctx, "git", []string{"worktree", "list", "--porcelain"}, executor.Options{Cwd: dir})
+	if err != nil {
+		return Checkout{}, err
+	}
+	if worktrees.ExitCode != 0 {
+		return Checkout{}, fmt.Errorf("git worktree list failed: %s", FirstLine(worktrees.Stderr))
 	}
 	// The pattern also matches branches below it, main/x for main, but git does
 	// not allow both to exist.
-	commit, worktree, _ := strings.Cut(strings.TrimSpace(result.Stdout), " ")
-	return Checkout{Commit: commit, Worktree: worktree}, nil
+	return Checkout{Commit: strings.TrimSpace(found.Stdout), Worktree: worktreeOn(ref, worktrees.Stdout)}, nil
+}
+
+// worktreeOn finds the worktree that has ref checked out in the output of
+// git worktree list --porcelain. A bare repository is listed without a branch.
+// Its HEAD names one all the same, and %(worktreepath) takes that for a checkout.
+func worktreeOn(ref, list string) string {
+	worktree := ""
+	for _, line := range strings.Split(list, "\n") {
+		if path, isPath := strings.CutPrefix(line, "worktree "); isPath {
+			worktree = path
+		} else if line == "branch "+ref {
+			return worktree
+		}
+	}
+	return ""
 }
 
 // IsShallow reports whether the history of dir is cut off.

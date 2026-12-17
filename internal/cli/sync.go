@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/daFish/gogo-meta/internal/config"
 	"github.com/daFish/gogo-meta/internal/executor"
@@ -455,7 +456,10 @@ type syncReport struct {
 	nextStep string
 }
 
-func (r *syncReport) note(event string) { r.events = append(r.events, event) }
+// note adds an event. An error can have more than one line, a status cannot.
+func (r *syncReport) note(event string) {
+	r.events = append(r.events, strings.ReplaceAll(event, "\n", "; "))
+}
 
 func (r *syncReport) fail(event string) {
 	r.note(event)
@@ -497,7 +501,7 @@ func (s *projectSyncer) execute(ctx context.Context, ex executor.Executor, dir s
 		restoreLocalChanges(ctx, ex, dir, stashID, private, report)
 	default:
 		report.note(stashKeptMsg)
-		report.nextStep += fmt.Sprintf(`, then "%s" to get your local changes back`, referToStash(ctx, ex, dir, stashID).restore)
+		report.nextStep += ", then " + restoreStep(referToStash(ctx, ex, dir, stashID), private)
 	}
 	return report.outcome()
 }
@@ -514,12 +518,10 @@ func (s *projectSyncer) updateAndReturn(ctx context.Context, ex executor.Executo
 
 	if err := switchToDefaultBranch(ctx, ex, dir, plan); err != nil {
 		report.fail(fmt.Sprintf("cannot switch to %s: %v", plan.defaultBranch, err))
-		return true
+		return !errors.Is(err, gitwork.ErrPositionUnknown) || returnToStart(ctx, ex, dir, plan, report)
 	}
 	updated := fastForwardDefaultBranch(ctx, ex, dir, plan, report)
-	if err := gitwork.Return(ctx, ex, dir, plan.start); err != nil {
-		report.fail(fmt.Sprintf("cannot switch back to %s: %v", plan.start, err))
-		report.nextStep = fmt.Sprintf(`clear up what stopped git and run "%s"`, switchCommand(plan.start))
+	if !returnToStart(ctx, ex, dir, plan, report) {
 		return false
 	}
 	if updated && plan.rebase {
@@ -528,6 +530,17 @@ func (s *projectSyncer) updateAndReturn(ctx context.Context, ex executor.Executo
 
 	report.note("back on " + plan.start.String())
 	plan.noteMissingRebase(report)
+	return true
+}
+
+// returnToStart goes back to where the project was. If that fails, it sets the
+// next step.
+func returnToStart(ctx context.Context, ex executor.Executor, dir string, plan syncPlan, report *syncReport) (returned bool) {
+	if err := gitwork.Return(ctx, ex, dir, plan.start); err != nil {
+		report.fail(fmt.Sprintf("cannot switch back to %s: %v", plan.start, err))
+		report.nextStep = fmt.Sprintf(`clear up what stopped git and run "%s"`, switchCommand(plan.start))
+		return false
+	}
 	return true
 }
 
@@ -559,7 +572,19 @@ func switchCommand(position gitwork.Position) string {
 	if position.Branch == "" {
 		return "git switch --detach " + position.Commit
 	}
-	return "git switch " + position.Branch
+	return "git switch " + shellQuote(position.Branch)
+}
+
+// shellQuote quotes a word for a command that somebody will paste into a shell,
+// if it needs that. Branch and file names can have any character in them.
+func shellQuote(word string) string {
+	isSpecial := func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("_-./@%+=:,", r)
+	}
+	if word != "" && strings.IndexFunc(word, isSpecial) < 0 {
+		return word
+	}
+	return "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
 }
 
 // rebase rebases the working branch onto the default branch. Like
@@ -595,20 +620,38 @@ func restoreLocalChanges(ctx context.Context, ex executor.Executor, dir, stashID
 	case err == nil:
 		report.note("local changes restored, but no longer staged")
 	case errors.As(err, &kept):
-		reportKeptStash(kept, referToStash(ctx, ex, dir, stashID), report)
+		reportKeptStash(kept, referToStash(ctx, ex, dir, stashID), private, report)
 	default:
 		report.fail(fmt.Sprintf("local changes not restored: %v", err))
-		report.nextStep = fmt.Sprintf(`run "%s" to get your local changes back`, referToStash(ctx, ex, dir, stashID).restore)
+		report.nextStep = "run " + restoreStep(referToStash(ctx, ex, dir, stashID), private)
 	}
-	if err := private.Protect(); err != nil {
+	if err := private.Protect(dir); err != nil {
 		report.fail(fmt.Sprintf("permissions not restored: %v", err))
 	}
+}
+
+// restoreStep says how to get the changes of a stash entry that was not applied.
+// git does not restore the permissions of private files, so it names those too.
+func restoreStep(stash stashReference, private gitwork.PrivateFiles) string {
+	step := fmt.Sprintf(`"%s" to get your local changes back`, stash.restore)
+	if len(private) == 0 {
+		return step
+	}
+	const shown = 5
+	var commands []string
+	for _, name := range private.Names()[:min(shown, len(private))] {
+		commands = append(commands, fmt.Sprintf(`"chmod %o %s"`, private[name].Perm(), shellQuote(name)))
+	}
+	if len(private) > shown {
+		commands = append(commands, fmt.Sprintf("the same for %d more", len(private)-shown))
+	}
+	return step + " and, because git makes your private files readable for everybody, " + strings.Join(commands, ", ")
 }
 
 // reportKeptStash says what is left to do about changes that could not be
 // restored completely. Whatever only the stash entry has comes before dropping
 // it.
-func reportKeptStash(kept *gitwork.KeptError, stash stashReference, report *syncReport) {
+func reportKeptStash(kept *gitwork.KeptError, stash stashReference, private gitwork.PrivateFiles, report *syncReport) {
 	var steps []string
 	switch {
 	case errors.Is(kept, gitwork.ErrConflicts):
@@ -620,7 +663,7 @@ func reportKeptStash(kept *gitwork.KeptError, stash stashReference, report *sync
 		return
 	case !kept.Applied:
 		report.fail(fmt.Sprintf("local changes not restored: %v", kept))
-		report.nextStep = fmt.Sprintf(`clear up what stopped git, then run "%s" to get your local changes back`, stash.restore)
+		report.nextStep = "clear up what stopped git, then run " + restoreStep(stash, private)
 		return
 	default:
 		report.fail(fmt.Sprintf("local changes not fully restored: %v", kept))
@@ -631,6 +674,9 @@ func reportKeptStash(kept *gitwork.KeptError, stash stashReference, report *sync
 	}
 	if len(kept.Staged) > 0 {
 		steps = append(steps, fmt.Sprintf(`copy what you had staged in %s out of the stash ("git show '%s^2:<file>'")`, fileList(kept.Staged), stash.id))
+	}
+	if len(kept.Deleted) > 0 {
+		steps = append(steps, fmt.Sprintf("delete %s again", fileList(kept.Deleted)))
 	}
 	if len(kept.Tracked) > 0 {
 		steps = append(steps, fmt.Sprintf(`compare %s with your version in the stash ("git show '%s:<file>'")`, fileList(kept.Tracked), stash.id))

@@ -94,9 +94,9 @@ func TestPrivateFiles(t *testing.T) {
 	assert.Len(t, private, 1)
 
 	id := r.stash("work")
-	require.NoError(t, private.Protect(), "files that are not there are no problem")
+	require.NoError(t, private.Protect(r.dir), "files that are not there are no problem")
 	require.NoError(t, unstash(ctx, shell, r.dir, id))
-	require.NoError(t, private.Protect())
+	require.NoError(t, private.Protect(r.dir))
 
 	info, err := os.Stat(key)
 	require.NoError(t, err)
@@ -143,6 +143,38 @@ func TestCheckRebase(t *testing.T) {
 		r.git("merge", "--quiet", "--no-commit", "--no-ff", "topic")
 		r.commit("fix.txt", "made in the merge\n")
 		require.ErrorContains(t, check(t, r), "merge commit")
+	})
+
+	t.Run("a merge that settled a conflict by keeping a file", func(t *testing.T) {
+		r := newFeature(t)
+		r.commit("story.txt", "feature\n")
+		r.git("switch", "--quiet", "main")
+		r.git("rm", "--quiet", "story.txt")
+		r.git("commit", "--quiet", "--message", "remove the story")
+		r.git("switch", "--quiet", "feature")
+		_, err := r.run("merge", "--quiet", "main")
+		require.Error(t, err)
+		r.git("add", "story.txt")
+		r.git("commit", "--quiet", "--message", "keep the story")
+		r.commitOn("main", "second.txt", "main again\n")
+		require.ErrorContains(t, check(t, r), "merge commit")
+	})
+
+	t.Run("a merge of more than two branches", func(t *testing.T) {
+		r := newFeature(t)
+		r.commitOn("topic-1", "topic-1.txt", "topic\n")
+		r.commitOn("topic-2", "topic-2.txt", "topic\n")
+		r.git("merge", "--quiet", "--message", "octopus", "topic-1", "topic-2")
+		require.ErrorContains(t, check(t, r), "more than two parents")
+	})
+
+	t.Run("a merge that git cannot compare", func(t *testing.T) {
+		r := newFeature(t)
+		r.git("merge", "--quiet", "--no-edit", "main")
+		r.commitOn("main", "second.txt", "main again\n")
+		loss, err := CheckRebase(ctx, failCommand("log --no-show-signature --format= --merges"), r.dir, main)
+		require.NoError(t, err)
+		require.ErrorContains(t, loss, "cannot tell")
 	})
 
 	for name, ignored := range map[string]struct{ pattern, file, committed string }{

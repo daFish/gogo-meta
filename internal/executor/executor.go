@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -17,7 +18,15 @@ type Options struct {
 	Cwd     string
 	Env     []string
 	Timeout time.Duration
+	// RawStdout keeps the whitespace around the standard output, which is
+	// trimmed otherwise.
+	RawStdout bool
 }
+
+// ErrNotStarted is returned for a command that could not be started, for
+// example because the machine is out of processes. Any exit code would pass for
+// an answer the command gave.
+var ErrNotStarted = errors.New("cannot start the command")
 
 // Result holds the output of a command execution.
 type Result struct {
@@ -89,6 +98,10 @@ func (e *ShellExecutor) run(ctx context.Context, name string, args []string, opt
 
 	err := cmd.Run()
 
+	if cmd.Process == nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("%w: %w", ErrNotStarted, err)
+	}
+
 	timedOut := ctx.Err() == context.DeadlineExceeded
 
 	exitCode := 0
@@ -104,9 +117,13 @@ func (e *ShellExecutor) run(ctx context.Context, name string, args []string, opt
 		exitCode = 124
 	}
 
+	out := stdout.String()
+	if !opts.RawStdout {
+		out = strings.TrimSpace(out)
+	}
 	return &Result{
 		ExitCode: exitCode,
-		Stdout:   strings.TrimSpace(stdout.String()),
+		Stdout:   out,
 		Stderr:   strings.TrimSpace(stderr.String()),
 		TimedOut: timedOut,
 	}, nil

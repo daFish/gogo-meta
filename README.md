@@ -1062,8 +1062,8 @@ and leaves the project untouched when it finds one:
 
 - changes to a file marked `git update-index --assume-unchanged`. Mark it with
   `--skip-worktree` instead, which git respects.
-- an ignored file in the place of a tracked one, for example in a directory that
-  replaced a tracked file
+- an ignored file or a git repository in the place of a tracked file, for example in
+  a directory that replaced it
 - a nested repository that git does not recognize as one, because its `.git`
   directory is damaged
 
@@ -1075,7 +1075,9 @@ changes and something to update:
   way with `core.autocrlf`.
 - Empty directories, a commit message prepared by `git merge --squash`, and the
   permissions of tracked files beyond the executable bit are not restored. Those of
-  untracked files that not everybody may read, such as keys, are.
+  untracked files that not everybody may read, such as keys, and of directories with
+  untracked files that not everybody may enter are. When your changes stay in the
+  stash, the next step has the `chmod` commands to run after you restore them.
 
 #### Rebasing the working branch
 
@@ -1090,9 +1092,12 @@ Off by default. Turn it on for one run with `--rebase`, or for every run with
   `gogo git push` is rejected for such a branch. Merge commits on the branch are
   flattened, as with any plain `git rebase`.
 - It **leaves a branch alone** when git would lose something without a word: when a
-  merge commit on it has changes of its own, such as resolved conflicts, or when one
-  of its commits has a file that is ignored and present now. The result says
-  `not rebased` and why. Run `git rebase` yourself if that is what you want.
+  merge commit on it is not what git makes of its parents, because it resolved
+  conflicts or left something out, when it merged more than two branches at once,
+  when a file marked `--assume-unchanged` has changes, or when one of its commits has
+  a file that is ignored and present now. The result says `not rebased` and why. Run
+  `git rebase` yourself if that is what you want. Branches with merge commits need
+  git 2.35 or later.
 - It runs whenever the branch lacks commits of the default branch, even if this
   run fetched nothing new.
 - Rebases run one project at a time, even with `--parallel`, because they can

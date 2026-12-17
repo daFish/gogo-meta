@@ -732,3 +732,21 @@ func TestLoopParallelShowsTheProgressLineOnATerminal(t *testing.T) {
 	assert.Less(t, lastClear, summary, "the line must be cleared before the summary")
 	assert.NotContains(t, printed[lastClear:], "waiting on", "the line must not be drawn again once it is cleared")
 }
+
+func TestLoopFailedStartDoesNotCancelTheOthers(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	output.Writer, output.ErrWriter = &stdout, &stderr
+	t.Cleanup(func() { output.Writer, output.ErrWriter = os.Stdout, os.Stderr })
+	dir := t.TempDir()
+	cfg := config.MetaConfig{Projects: map[string]string{"a": "url-a", "b": "url-b"}}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a"), nil, 0o644)) // no directory to run in
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "b"), 0o755))
+
+	results, err := Loop(context.Background(), ShellCommand(executor.NewShellExecutor(), "true"), Context{Config: cfg, MetaDir: dir}, Options{Parallel: true, Concurrency: 1})
+
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	assert.False(t, results[0].Success)
+	assert.Contains(t, results[0].Result.Stderr, executor.ErrNotStarted.Error())
+	assert.True(t, results[1].Success)
+}

@@ -29,6 +29,7 @@ type KeptError struct {
 	Complete  bool     // the working copy has all of it, so the entry is only a copy
 	Untracked []string // untracked files that are not back as they were
 	Staged    []string // files whose staged version is neither staged nor on disk
+	Deleted   []string // files it deletes that are still there
 	// Tracked are the files that differ from the entry although git gave up on
 	// applying it. It may have merged them with what changed underneath them.
 	Tracked []string
@@ -67,8 +68,7 @@ func Stash(ctx context.Context, ex executor.Executor, dir, message string) (id s
 // restaged is false when git could not do that. On any error the entry is kept,
 // and once git tried to apply it, the error is a *KeptError.
 func Unstash(ctx context.Context, ex executor.Executor, dir, id string) (restaged bool, err error) {
-	entry, err := stashName(ctx, ex, dir, id)
-	if err != nil {
+	if _, err := stashName(ctx, ex, dir, id); err != nil {
 		return false, err
 	}
 	before, err := changes(ctx, ex, dir)
@@ -80,7 +80,7 @@ func Unstash(ctx context.Context, ex executor.Executor, dir, id string) (restage
 	var popErr error
 	var after string
 	persist(func() (done bool) {
-		if popErr = run(ctx, ex, dir, "stash", "pop", "--index", entry); popErr == nil {
+		if popErr, err = runOnEntry(ctx, ex, dir, id, "pop", "--index"); popErr == nil || err != nil {
 			return true
 		}
 		after, err = changes(ctx, ex, dir)
@@ -97,7 +97,7 @@ func Unstash(ctx context.Context, ex executor.Executor, dir, id string) (restage
 	// changes inside submodules behind.
 	if after == before {
 		restaged = false
-		popErr, err = unstashUnstaged(ctx, ex, dir, id, entry, popErr)
+		popErr, err = unstashUnstaged(ctx, ex, dir, id, popErr)
 		if err != nil || popErr == nil {
 			return false, err
 		}
@@ -116,7 +116,7 @@ func Unstash(ctx context.Context, ex executor.Executor, dir, id string) (restage
 		kept.Cause, kept.Complete = ErrConflicts, false
 	}
 	if errors.Is(kept, errNotStaged) || errors.Is(kept, ErrConflicts) {
-		kept.Tracked = nil
+		kept.Tracked, kept.Deleted = nil, nil
 	}
 	// git also fails over an untracked file that is already there, even when it
 	// is the same file. That is always so after a git rm --cached.
@@ -129,16 +129,16 @@ func Unstash(ctx context.Context, ex executor.Executor, dir, id string) (restage
 // unstashUnstaged applies an entry without staging anything. A staged version
 // that differs from the file on disk would be lost that way, so the entry is
 // kept if it has one.
-func unstashUnstaged(ctx context.Context, ex executor.Executor, dir, id, entry string, indexErr error) (popErr, err error) {
+func unstashUnstaged(ctx context.Context, ex executor.Executor, dir, id string, indexErr error) (popErr, err error) {
 	staged, err := separatelyStaged(ctx, ex, dir, id)
 	if err != nil {
 		return nil, errors.Join(indexErr, err)
 	}
 	if len(staged) == 0 {
-		return run(ctx, ex, dir, "stash", "pop", "--no-index", entry), nil
+		return runOnEntry(ctx, ex, dir, id, "pop", "--no-index")
 	}
-	if applyErr := run(ctx, ex, dir, "stash", "apply", "--no-index", entry); applyErr != nil {
-		return applyErr, nil
+	if applyErr, err := runOnEntry(ctx, ex, dir, id, "apply", "--no-index"); applyErr != nil || err != nil {
+		return applyErr, err
 	}
 	return fmt.Errorf("%w: %w", errNotStaged, indexErr), nil
 }
@@ -178,9 +178,32 @@ func compareWithEntry(ctx context.Context, ex executor.Executor, dir, id string)
 		return nil, err
 	}
 	kept.Tracked = intersect(changed, differing)
-	kept.Applied = len(kept.Tracked) == 0
+	if kept.Deleted, err = undeletedFiles(ctx, ex, dir, id, hasUntracked); err != nil {
+		return nil, err
+	}
+	kept.Applied = len(kept.Tracked)+len(kept.Deleted) == 0
 	kept.Complete = kept.Applied && len(kept.Untracked) == 0 && len(kept.Staged) == 0
 	return &kept, nil
+}
+
+// undeletedFiles lists the files that a stash entry deletes but that are still
+// there. One that the entry has as untracked as well is meant to be.
+func undeletedFiles(ctx context.Context, ex executor.Executor, dir, id string, hasUntracked bool) ([]string, error) {
+	deleted, err := names(ctx, ex, dir, nil, "diff-tree", "-r", "--name-only", "--no-renames", "--diff-filter=D", "-z", id+"^1", id)
+	if err != nil {
+		return nil, err
+	}
+	if hasUntracked {
+		untracked, err := names(ctx, ex, dir, nil, "ls-tree", "-r", "--name-only", "--full-tree", "-z", id+"^3")
+		if err != nil {
+			return nil, err
+		}
+		deleted = without(deleted, untracked)
+	}
+	return slices.DeleteFunc(deleted, func(name string) bool {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		return err != nil || info.IsDir()
+	}), nil
 }
 
 // separatelyStaged lists the files of a stash entry that were staged in another
@@ -275,12 +298,21 @@ func stashName(ctx context.Context, ex executor.Executor, dir, id string) (strin
 	return fmt.Sprintf("%s@{%d}", stashRef, i), nil
 }
 
-func dropStash(ctx context.Context, ex executor.Executor, dir, id string) error {
+// runOnEntry runs a git stash command on the entry with the given id. It looks
+// up the name every time, right before it is used: whoever runs git stash in any
+// worktree of the repository renumbers the entries. err means that the command
+// did not run.
+func runOnEntry(ctx context.Context, ex executor.Executor, dir, id, command string, options ...string) (commandErr, err error) {
 	entry, err := stashName(ctx, ex, dir, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return run(ctx, ex, dir, "stash", "drop", "--quiet", entry)
+	return run(ctx, ex, dir, slices.Concat([]string{"stash", command}, options, []string{entry})...), nil
+}
+
+func dropStash(ctx context.Context, ex executor.Executor, dir, id string) error {
+	dropErr, err := runOnEntry(ctx, ex, dir, id, "drop", "--quiet")
+	return errors.Join(dropErr, err)
 }
 
 // differingFiles lists the files of a tree that are missing from the working

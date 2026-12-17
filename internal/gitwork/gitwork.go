@@ -24,6 +24,10 @@ import (
 // tree for the user to resolve.
 var ErrConflicts = errors.New("conflicts")
 
+// ErrPositionUnknown is returned when a switch failed and git could not tell
+// where HEAD is now. It may have moved.
+var ErrPositionUnknown = errors.New("cannot tell which branch is checked out")
+
 // Position is what HEAD points at: a branch, or a commit when it is detached.
 type Position struct {
 	Branch string // empty when detached
@@ -99,13 +103,21 @@ type destination struct {
 // alone is not enough: git passes on the one of the post-checkout hook, which
 // runs after the switch is complete.
 func switchHead(ctx context.Context, ex executor.Executor, dir string, target destination, args ...string) error {
+	inTheWay, err := presentFiles(ctx, ex, dir, target.ref)
+	if err != nil {
+		return err
+	}
 	switchErr := run(ctx, ex, dir, append([]string{"switch"}, args...)...)
 	if switchErr == nil {
 		return nil
 	}
-	status, err := gitstate.Inspect(ctx, ex, dir)
+	var status gitstate.Status
+	persist(func() (done bool) {
+		status, err = gitstate.Inspect(ctx, ex, dir)
+		return err == nil
+	})
 	if err != nil {
-		return errors.Join(switchErr, err)
+		return fmt.Errorf("%w; %w: %w", switchErr, ErrPositionUnknown, err)
 	}
 	// HEAD can name a branch that does not exist yet.
 	reached := status.Branch == target.position.Branch && !status.Unborn()
@@ -115,22 +127,27 @@ func switchHead(ctx context.Context, ex executor.Executor, dir string, target de
 	if reached {
 		return nil
 	}
-	return undo(ctx, ex, dir, target.ref, switchErr)
+	return undo(ctx, ex, dir, target.ref, inTheWay, switchErr)
 }
 
 // FastForward advances the current branch of dir to ref under the rules of
 // gitstate.FastForwardTo.
 func FastForward(ctx context.Context, ex executor.Executor, dir, ref string) error {
+	inTheWay, err := presentFiles(ctx, ex, dir, ref)
+	if err != nil {
+		return err
+	}
 	if err := failure(gitstate.FastForwardTo(ctx, ex, dir, ref)); err != nil {
-		return undo(ctx, ex, dir, ref, err)
+		return undo(ctx, ex, dir, ref, inTheWay, err)
 	}
 	return nil
 }
 
 // undo cleans up after a switch or fast-forward to ref that failed with cause,
-// and returns what there is to report.
-func undo(ctx context.Context, ex executor.Executor, dir, ref string, cause error) error {
-	if err := undoPartial(ctx, ex, dir, ref); err != nil {
+// and returns what there is to report. inTheWay is what presentFiles returned
+// before the step.
+func undo(ctx context.Context, ex executor.Executor, dir, ref string, inTheWay []string, cause error) error {
+	if err := undoPartial(ctx, ex, dir, ref, inTheWay); err != nil {
 		return fmt.Errorf("%w; some of its files may be left in the working tree: %w", cause, err)
 	}
 	return cause
@@ -180,16 +197,22 @@ func run(ctx context.Context, ex executor.Executor, dir string, args ...string) 
 // output runs git and returns what it printed. A nil env is the environment of
 // this process.
 func output(ctx context.Context, ex executor.Executor, dir string, env []string, args ...string) (string, error) {
-	result, err := ex.ExecuteArgs(ctx, "git", args, executor.Options{Cwd: dir, Env: env})
+	raw, err := rawOutput(ctx, ex, dir, env, args...)
+	return strings.TrimSpace(raw), err
+}
+
+func rawOutput(ctx context.Context, ex executor.Executor, dir string, env []string, args ...string) (string, error) {
+	result, err := ex.ExecuteArgs(ctx, "git", args, executor.Options{Cwd: dir, Env: env, RawStdout: true})
 	if err := failure(result, err); err != nil {
 		return "", err
 	}
 	return result.Stdout, nil
 }
 
-// names is output for a git command that lists names ending in NUL.
+// names is output for a git command that lists names ending in NUL. Nothing is
+// trimmed, because a name can start or end with whitespace.
 func names(ctx context.Context, ex executor.Executor, dir string, env []string, args ...string) ([]string, error) {
-	list, err := output(ctx, ex, dir, env, args...)
+	list, err := rawOutput(ctx, ex, dir, env, args...)
 	if err != nil {
 		return nil, err
 	}

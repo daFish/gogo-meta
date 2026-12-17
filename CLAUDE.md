@@ -147,6 +147,8 @@ gogo --sequential exec "..."       # One project at a time
 - Override `output.Writer` / `output.ErrWriter` to suppress and capture console output in tests
 - Table-driven tests with `testify/assert` and `testify/require`
 - Integration tests verify command behavior end-to-end
+- Tests that run git must not see an inherited `GIT_DIR` or `GIT_INDEX_FILE`, which git
+  exports to hooks: `TestMain` or `isolateGit` removes every `GIT_*` variable
 
 ## Configuration Files
 
@@ -279,15 +281,20 @@ Rules that must not be broken:
   `internal/gitwork`. `gogo update` uses `gitstate` only.
 - The state git leaves behind decides, not messages, and not an exit code alone:
   `git stash push` exits 0 when it saved nothing, and a failing `post-checkout`
-  hook makes a completed switch exit non-zero. A stash is popped by its id, never
-  as "the latest entry", and a printed next step relies on the latest entry only
+  hook makes a completed switch exit non-zero. A command that could not be started
+  is `executor.ErrNotStarted`, never an exit code, which would pass for an answer. A
+  stash is popped by its id, never as "the latest entry", and the id is looked up
+  again right before every use (`runOnEntry`). A printed next step relies on the latest entry only
   when `gitwork.OwnsLatestStash` says so.
 - A stash entry is only dropped when everything in it is back. `gitwork.Unstash`
   otherwise returns a `KeptError` that lists what only the entry has, and the next
   step names those files before it says `git stash drop`.
 - What git destroys without saying so is looked for beforehand: `CheckStash` before
   a stash, `CheckRebase` before a rebase. A switch or fast-forward that stopped
-  half-way is undone, but only files that are exactly as in its target are touched.
+  half-way is undone, but only files that are exactly as in its target are touched,
+  and none that were there before (`presentFiles`).
+- File names are read with `names`, which does not trim: a name can start with a
+  space. Names in a printed command go through `shellQuote`.
 - All checks, the fetch and the comparison come before the first change. From that
   change on (the stash, or the switch when the tree is clean) everything runs under
   `context.WithoutCancel`, so nothing is cancellable and Ctrl-C or SIGHUP cannot
@@ -295,7 +302,8 @@ Rules that must not be broken:
 - Everything from the first inspection on happens under the lock of the repository
   (`lockRepository`), which worktrees and other gogo processes share.
 - Every failure after the stash still returns and unstashes, unless the return
-  failed or a rebase is still in progress: then the stash is kept, not applied.
+  failed or a rebase is still in progress: then the stash is kept, not applied. When
+  git cannot tell where HEAD is (`gitwork.ErrPositionUnknown`), returning comes first.
 - A rebase only runs after the guarded switch to the default branch succeeded, even
   when that branch has nothing to update: `git switch --no-overwrite-ignore`
   refuses to overwrite ignored files, `git rebase` has no such option.

@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -72,6 +73,18 @@ func skipMissingDirectories(command CommandFn) CommandFn {
 	}
 }
 
+// reportFailedStarts turns a command that could not be started into a failure of
+// its project. As an error it would cancel the others.
+func reportFailedStarts(command CommandFn) CommandFn {
+	return func(ctx context.Context, absoluteDir, projectPath string) (*executor.Result, error) {
+		result, err := command(ctx, absoluteDir, projectPath)
+		if errors.Is(err, executor.ErrNotStarted) {
+			return &executor.Result{ExitCode: 1, Stderr: err.Error()}, nil
+		}
+		return result, err
+	}
+}
+
 // Loop executes command across all matching project directories.
 func Loop(ctx context.Context, command CommandFn, loopCtx Context, opts Options) ([]Result, error) {
 	directories := config.GetProjectPaths(loopCtx.Config)
@@ -82,7 +95,7 @@ func Loop(ctx context.Context, command CommandFn, loopCtx Context, opts Options)
 		return nil, nil
 	}
 
-	command = skipMissingDirectories(command)
+	command = skipMissingDirectories(reportFailedStarts(command))
 
 	var err error
 	var results []Result
