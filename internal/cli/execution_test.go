@@ -205,8 +205,10 @@ func TestResolveExecutionAgainstTheMergedConfig(t *testing.T) {
 }
 
 // overlapProbe is a shell command that leaves an "overlap" file in the meta
-// directory when it starts while another project is still running it.
-const overlapProbe = `mkdir ../running 2>/dev/null || touch ../overlap; sleep 0.2; rmdir ../running 2>/dev/null; true`
+// directory when it starts while another project is still running it. The shell
+// creates the lock itself (set -C), because the mkdir of uutils coreutils, which
+// Ubuntu 26.04 ships, can succeed for two processes at once.
+const overlapProbe = `(set -C; : > ../running) 2>/dev/null || touch ../overlap; sleep 0.2; rm -f ../running; true`
 
 func setupOverlapRepo(t *testing.T, files map[string]string) string {
 	t.Helper()
