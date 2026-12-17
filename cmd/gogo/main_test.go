@@ -24,6 +24,15 @@ func TestMain(m *testing.M) {
 		main()
 		return
 	}
+	// A git hook that runs the tests exports GIT_DIR and GIT_INDEX_FILE, and the
+	// tests would work on the repository of the hook.
+	for _, variable := range os.Environ() {
+		if name, _, _ := strings.Cut(variable, "="); strings.HasPrefix(name, "GIT_") {
+			if err := os.Unsetenv(name); err != nil {
+				panic(err)
+			}
+		}
+	}
 	os.Exit(m.Run())
 }
 
