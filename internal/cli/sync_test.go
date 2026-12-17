@@ -20,6 +20,7 @@ import (
 
 	"github.com/daFish/gogo-meta/internal/config"
 	"github.com/daFish/gogo-meta/internal/executor"
+	"github.com/daFish/gogo-meta/internal/gitwork"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -176,6 +177,14 @@ func tryGit(dir string, args ...string) (string, error) {
 func (p *syncProject) git(args ...string) string {
 	p.t.Helper()
 	return git(p.t, p.dir, args...)
+}
+
+// latestStashID is the id of the latest stash entry as next steps spell it.
+func (p *syncProject) latestStashID() string {
+	p.t.Helper()
+	id, err := gitwork.ShortID(context.Background(), executor.NewShellExecutor(), p.dir, p.git("rev-parse", "stash@{0}"))
+	require.NoError(p.t, err)
+	return id
 }
 
 // push adds a commit with the given files to the default branch of origin, as
@@ -1151,7 +1160,7 @@ func TestSyncUntrackedFileThatTheUpdateTracks(t *testing.T) {
 
 	assert.Equal(t, 1, code)
 	assert.Contains(t, messageOf(t, out, "api"), "main updated (1 commit(s)), local changes not fully restored: ")
-	id := api.git("rev-parse", "--short", "stash@{0}")
+	id := api.latestStashID()
 	assert.Equal(t, `copy your own new.txt out of the stash ("git show '`+id+`^3:<file>'"), then run "git stash drop" (your changes are kept in the stash until then)`, nextStepOf(t, out, "api"))
 	assert.Equal(t, "theirs\n", api.read("new.txt"))
 	assert.Equal(t, "other\nmine\n", api.read("other.txt"), "the rest of the changes is restored")
@@ -1172,7 +1181,7 @@ func TestSyncNamesWhatAConflictHides(t *testing.T) {
 
 	assert.Equal(t, 1, code)
 	assert.Equal(t, "main updated (1 commit(s)), local changes restored with conflicts", messageOf(t, out, "api"))
-	id := api.git("rev-parse", "--short", "stash@{0}")
+	id := api.latestStashID()
 	assert.Equal(t, `resolve the conflicts, copy your own new.txt out of the stash ("git show '`+id+`^3:<file>'"), then run "git stash drop" (your changes are kept in the stash until then)`, nextStepOf(t, out, "api"))
 	assert.Equal(t, "my own", api.git("show", id+"^3:new.txt"))
 }
@@ -1211,7 +1220,7 @@ func TestSyncStagedChangesThatCannotBeStagedAgain(t *testing.T) {
 
 		assert.Equal(t, 1, code)
 		assert.Contains(t, messageOf(t, out, "api"), "local changes not fully restored: cannot stage the changes again: ")
-		id := api.git("rev-parse", "--short", "stash@{0}")
+		id := api.latestStashID()
 		assert.Equal(t, `copy what you had staged in story.txt out of the stash ("git show '`+id+`^2:<file>'"), then run "git stash drop" (your changes are kept in the stash until then)`, nextStepOf(t, out, "api"))
 		assert.Equal(t, "one\nstaged only\nthree", api.git("show", id+"^2:story.txt"))
 		assert.Equal(t, "zero\n"+updated, api.read("story.txt"))

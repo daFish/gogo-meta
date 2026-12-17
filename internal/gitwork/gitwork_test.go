@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -694,6 +695,28 @@ func TestOwnsLatestStash(t *testing.T) {
 
 	r.git("worktree", "add", "--quiet", "-b", "other", filepath.Join(t.TempDir(), "worktree"))
 	assert.False(t, owns(newer), "the other worktree can add an entry at any time")
+}
+
+// About one in 27 commits has a short id of digits only.
+func TestShortIDIsNotTakenForAnEntryNumber(t *testing.T) {
+	ctx := context.Background()
+	r := newRepo(t)
+	r.write("story.txt", "edited\n")
+	original := r.stash("original")
+
+	id := original
+	for attempt := 0; !isNumber(r.git("rev-parse", "--short", id)); attempt++ {
+		require.Less(t, attempt, 1000)
+		id = r.git("commit-tree", original+"^{tree}", "-p", original+"^1", "-p", original+"^2", "-m", strconv.Itoa(attempt))
+	}
+	r.git("stash", "store", "--message", "same changes", id)
+
+	short, err := ShortID(ctx, shell, r.dir, id)
+
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(id, short))
+	r.git("stash", "apply", "--index", short)
+	assert.Equal(t, "edited\n", r.read("story.txt"))
 }
 
 func TestStashEntries(t *testing.T) {

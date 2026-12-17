@@ -237,10 +237,20 @@ func OwnsLatestStash(ctx context.Context, ex executor.Executor, dir, id string) 
 	return strings.Count("\n"+worktrees, "\nworktree ") == 1, nil
 }
 
-// ShortID abbreviates the id of a commit the way git does.
+// ShortID abbreviates the id of a commit the way git does, but never to digits
+// only: git stash takes those for the number of an entry.
 func ShortID(ctx context.Context, ex executor.Executor, dir, id string) (string, error) {
-	return output(ctx, ex, dir, nil, "rev-parse", "--short", id)
+	short, err := output(ctx, ex, dir, nil, "rev-parse", "--short", id)
+	if err != nil {
+		return "", err
+	}
+	for isNumber(short) && len(short) < len(id) {
+		short = id[:len(short)+1]
+	}
+	return short, nil
 }
+
+func isNumber(s string) bool { return strings.Trim(s, "0123456789") == "" }
 
 func latestStash(ctx context.Context, ex executor.Executor, dir string) (string, error) {
 	entries, err := StashEntries(ctx, ex, dir)
