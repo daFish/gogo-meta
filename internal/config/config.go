@@ -106,6 +106,7 @@ type MetaConfig struct {
 	Groups    map[string][]string      `json:"groups,omitempty" yaml:"groups,omitempty"`
 	Commands  map[string]CommandConfig `json:"commands,omitempty" yaml:"commands,omitempty"`
 	Execution *ExecutionConfig         `json:"execution,omitempty" yaml:"execution,omitempty"`
+	Sync      *SyncConfig              `json:"sync,omitempty" yaml:"sync,omitempty"`
 }
 
 // ExecutionMode is how a command runs in all projects: at once or one after
@@ -164,6 +165,40 @@ func (e *ExecutionConfig) mergedWith(overlay *ExecutionConfig) *ExecutionConfig 
 		if layer.Concurrency != nil {
 			concurrency := *layer.Concurrency
 			merged.Concurrency = &concurrency
+		}
+	}
+	return merged
+}
+
+// SyncConfig is the sync block: config-wide defaults for gogo sync. A key left
+// empty is not set, so overlays can override one key and keep the others.
+type SyncConfig struct {
+	Rebase *bool `json:"rebase,omitempty" yaml:"rebase,omitempty"`
+}
+
+// RebaseWorkingBranch reports whether the block turns on rebasing, and whether
+// it sets the key at all. A nil block sets nothing.
+func (s *SyncConfig) RebaseWorkingBranch() (rebase, set bool) {
+	if s == nil || s.Rebase == nil {
+		return false, false
+	}
+	return *s.Rebase, true
+}
+
+func (s *SyncConfig) clone() *SyncConfig {
+	if s == nil {
+		return nil
+	}
+	return s.mergedWith(nil)
+}
+
+// mergedWith returns a copy of the block with every key the overlay sets
+// taken from the overlay. Neither block is shared with the result.
+func (s *SyncConfig) mergedWith(overlay *SyncConfig) *SyncConfig {
+	merged := &SyncConfig{}
+	for _, layer := range []*SyncConfig{s, overlay} {
+		if rebase, set := layer.RebaseWorkingBranch(); set {
+			merged.Rebase = &rebase
 		}
 	}
 	return merged
@@ -678,9 +713,9 @@ func WriteMetaConfig(dir string, config MetaConfig, format ConfigFormat) error {
 	return os.WriteFile(metaPath, content, 0o644)
 }
 
-// MergeConfigs merges an overlay config into a base config. The execution
-// block is merged key by key: a key the overlay sets wins, one it leaves
-// unset keeps the base's value.
+// MergeConfigs merges an overlay config into a base config. The execution and
+// sync blocks are merged key by key: a key the overlay sets wins, one it
+// leaves unset keeps the base's value.
 func MergeConfigs(base, overlay MetaConfig) MetaConfig {
 	// Merge projects (overlay wins).
 	projects := make(map[string]string, len(base.Projects)+len(overlay.Projects))
@@ -736,6 +771,11 @@ func MergeConfigs(base, overlay MetaConfig) MetaConfig {
 		execution = base.Execution.mergedWith(overlay.Execution)
 	}
 
+	var sync *SyncConfig
+	if base.Sync != nil || overlay.Sync != nil {
+		sync = base.Sync.mergedWith(overlay.Sync)
+	}
+
 	return MetaConfig{
 		Schema:    base.Schema,
 		Projects:  projects,
@@ -743,6 +783,7 @@ func MergeConfigs(base, overlay MetaConfig) MetaConfig {
 		Groups:    groups,
 		Commands:  commands,
 		Execution: execution,
+		Sync:      sync,
 	}
 }
 
@@ -768,6 +809,7 @@ func AddProject(config MetaConfig, path, url string) MetaConfig {
 		Groups:    config.Groups,
 		Commands:  config.Commands,
 		Execution: config.Execution.clone(),
+		Sync:      config.Sync.clone(),
 	}
 }
 
@@ -824,6 +866,7 @@ func RemoveProject(config MetaConfig, path string) MetaConfig {
 		Groups:    groups,
 		Commands:  commands,
 		Execution: config.Execution.clone(),
+		Sync:      config.Sync.clone(),
 	}
 }
 

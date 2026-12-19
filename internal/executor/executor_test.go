@@ -84,6 +84,27 @@ func TestExecuteArgsTreatsArgsLiterally(t *testing.T) {
 	assert.Contains(t, res.Stdout, "$(touch") // echoed verbatim
 }
 
+func TestCommandThatCannotBeStarted(t *testing.T) {
+	missing := Options{Cwd: filepath.Join(t.TempDir(), "missing")}
+
+	_, err := NewShellExecutor().ExecuteArgs(context.Background(), "true", nil, missing)
+	require.ErrorIs(t, err, ErrNotStarted)
+	_, err = NewShellExecutor().Execute(context.Background(), "true", missing)
+	require.ErrorIs(t, err, ErrNotStarted)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result, err := NewShellExecutor().ExecuteArgs(ctx, "true", nil, Options{})
+	require.NoError(t, err, "a cancelled command fails like one that was killed")
+	assert.Equal(t, 1, result.ExitCode)
+}
+
+func TestRawStdout(t *testing.T) {
+	result, err := NewShellExecutor().ExecuteArgs(context.Background(), "printf", []string{" a \n"}, Options{RawStdout: true})
+	require.NoError(t, err)
+	assert.Equal(t, " a \n", result.Stdout)
+}
+
 func TestExecuteArgsCapturesExit(t *testing.T) {
 	e := NewShellExecutor()
 	res, err := e.ExecuteArgs(context.Background(), "false", nil, Options{Cwd: t.TempDir()})

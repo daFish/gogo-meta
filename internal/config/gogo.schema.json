@@ -109,6 +109,17 @@
           "maximum": 9223372036854775807
         }
       }
+    },
+    "sync": {
+      "description": "Defaults for gogo sync.",
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "rebase": {
+          "description": "Rebase the working branch of every project onto the updated default branch. Off by default. Overridden by --rebase.",
+          "type": ["boolean", "null"]
+        }
+      }
     }
   }
 }

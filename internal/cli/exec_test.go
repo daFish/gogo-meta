@@ -82,7 +82,7 @@ func TestExecRefusesAConfigTheSchemaRejects(t *testing.T) {
 			name:     "misspelled execution block in .gogo.local",
 			files:    map[string]string{".gogo": validPrimary, ".gogo.local": `{"executoin":{"mode":"sequential"}}`},
 			args:     []string{"exec", "touch marker"},
-			rejected: `.gogo.local: unknown key "executoin" (allowed: $schema, projects, ignore, groups, commands, execution)`,
+			rejected: `.gogo.local: unknown key "executoin" (allowed: $schema, projects, ignore, groups, commands, execution, sync)`,
 		},
 		{
 			name:     "invalid execution mode in the primary config",

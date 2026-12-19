@@ -34,12 +34,44 @@ const (
 	outcomeOK outcomeClass = iota
 	outcomeSkipped
 	outcomeFailed
+	// outcomeBlocked is a project that another one of the same run was in the
+	// way of. It is tried again at the end, and has failed if that changes
+	// nothing.
+	outcomeBlocked
 )
 
 type projectOutcome struct {
-	Path    string
-	Class   outcomeClass
-	Message string
+	Path     string
+	Class    outcomeClass
+	Message  string
+	NextStep string // what is left for the user to do; usually empty
+}
+
+// pullOutcome is what the pull phase did to one project.
+type pullOutcome struct {
+	class    outcomeClass
+	message  string
+	nextStep string
+}
+
+// pullStrategy is how the pull phase brings a project up to date that is
+// present and at its configured path.
+type pullStrategy struct {
+	label string
+	pull  func(ctx context.Context, ex executor.Executor, dir string, dryRun bool) pullOutcome
+	// reportsLess leaves out what gogo update has never reported: the pull of a
+	// project that was moved in the same run, the second of two config entries
+	// for one directory, and that an interrupt cut the inspection short.
+	reportsLess bool
+}
+
+var fastForwardStrategy = pullStrategy{
+	label:       "Pulling",
+	reportsLess: true,
+	pull: func(ctx context.Context, ex executor.Executor, dir string, dryRun bool) pullOutcome {
+		class, message := pullProject(ctx, ex, dir, dryRun)
+		return pullOutcome{class: class, message: message}
+	},
 }
 
 // pullTarget is a project the pull phase may advance. The directory is carried
@@ -58,49 +90,66 @@ func newUpdateCmd() *cobra.Command {
 
 Projects that moved are renamed to their configured path, projects that are
 missing are cloned, and the rest are fast-forwarded to their upstream. Nothing
-is merged, rebased or stashed, and no branch is switched.`,
+is merged, rebased or stashed, and no branch is switched. To update the default
+branch while you work on another one, use gogo sync.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			filterOpts, err := resolveFilterOptions(cmd)
+			opts, err := readUpdateOptions(cmd)
 			if err != nil {
 				return err
 			}
-			execution, err := readExecutionFlags(cmd)
-			if err != nil {
-				return err
-			}
+			opts.NoPull = getBoolFlag(cmd, "no-pull")
+
 			cwd, err := os.Getwd()
 			if err != nil {
 				return err
 			}
-
-			opts := updateOptions{
-				Filter:    filterOpts,
-				Execution: execution,
-				DryRun:    getBoolFlag(cmd, "dry-run"),
-				NoMigrate: getBoolFlag(cmd, "no-migrate"),
-				NoClone:   getBoolFlag(cmd, "no-clone"),
-				NoPull:    getBoolFlag(cmd, "no-pull"),
-			}
-
-			code, err := runUpdate(cmd.Context(), newShellExecutor(), cwd, opts)
-			if err != nil {
-				return err
-			}
-			if code != 0 {
-				os.Exit(code)
-			}
-			return nil
+			return exitOnFailure(runUpdate(cmd.Context(), newShellExecutor(), cwd, opts))
 		},
 	}
 
+	addUpdateFlags(cmd)
+	cmd.Flags().Bool("no-pull", false, "Do not fast-forward projects that are present")
+	return cmd
+}
+
+// addUpdateFlags adds the flags gogo update and gogo sync have in common.
+func addUpdateFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("dry-run", false, "Show what would be done without changing anything")
 	cmd.Flags().Bool("no-migrate", false, "Do not move projects that are checked out at another path")
 	cmd.Flags().Bool("no-clone", false, "Do not clone projects that are missing")
-	cmd.Flags().Bool("no-pull", false, "Do not fast-forward projects that are present")
 	addFilterFlags(cmd)
 	addParallelFlags(cmd)
-	return cmd
+}
+
+// readUpdateOptions reads the flags of addUpdateFlags.
+func readUpdateOptions(cmd *cobra.Command) (updateOptions, error) {
+	filterOpts, err := resolveFilterOptions(cmd)
+	if err != nil {
+		return updateOptions{}, err
+	}
+	execution, err := readExecutionFlags(cmd)
+	if err != nil {
+		return updateOptions{}, err
+	}
+	return updateOptions{
+		Filter:    filterOpts,
+		Execution: execution,
+		DryRun:    getBoolFlag(cmd, "dry-run"),
+		NoMigrate: getBoolFlag(cmd, "no-migrate"),
+		NoClone:   getBoolFlag(cmd, "no-clone"),
+	}, nil
+}
+
+// exitOnFailure ends the process with a non-zero code of a finished run.
+func exitOnFailure(code int, err error) error {
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		os.Exit(code)
+	}
+	return nil
 }
 
 // outcomeRecorder collects one outcome per project. A project is classified by
@@ -115,11 +164,29 @@ func newOutcomeRecorder() *outcomeRecorder {
 }
 
 func (r *outcomeRecorder) record(path string, class outcomeClass, message string) {
+	r.recordPull(path, pullOutcome{class: class, message: message})
+}
+
+func (r *outcomeRecorder) recordPull(path string, pulled pullOutcome) {
 	if _, seen := r.byPath[path]; seen {
 		return
 	}
-	r.byPath[path] = projectOutcome{Path: path, Class: class, Message: message}
+	r.byPath[path] = projectOutcome{Path: path, Class: pulled.class, Message: pulled.message, NextStep: pulled.nextStep}
 	r.order = append(r.order, path)
+}
+
+// extend is recordPull for a project an earlier phase may have moved: it stays
+// one outcome, with both messages and the worse class.
+func (r *outcomeRecorder) extend(path string, pulled pullOutcome) {
+	moved, seen := r.byPath[path]
+	if !seen {
+		r.recordPull(path, pulled)
+		return
+	}
+	moved.Class = max(moved.Class, pulled.class)
+	moved.Message += ", " + pulled.message
+	moved.NextStep = pulled.nextStep
+	r.byPath[path] = moved
 }
 
 func (r *outcomeRecorder) outcomes() []projectOutcome {
@@ -134,6 +201,12 @@ func (r *outcomeRecorder) outcomes() []projectOutcome {
 }
 
 func runUpdate(ctx context.Context, ex executor.Executor, cwd string, opts updateOptions) (int, error) {
+	return converge(ctx, ex, cwd, opts, func(config.MetaConfig) pullStrategy { return fastForwardStrategy })
+}
+
+// converge moves, clones and pulls the selected projects and returns the exit
+// code. strategyFor picks the pull strategy once the merged config is known.
+func converge(ctx context.Context, ex executor.Executor, cwd string, opts updateOptions, strategyFor func(config.MetaConfig) pullStrategy) (int, error) {
 	if opts.NoMigrate && opts.NoClone && opts.NoPull {
 		return 0, errors.New(allPhasesDisabledMsg)
 	}
@@ -166,11 +239,16 @@ func runUpdate(ctx context.Context, ex executor.Executor, cwd string, opts updat
 		return 0, nil
 	}
 
+	strategy := strategyFor(cfg)
 	inspecting := output.StartProgress("Inspecting working copy", 0)
 	plan, err := planMigration(ctx, ex, metaDir, cfg, selected)
 	inspecting.Stop()
 	if err != nil {
 		return 0, err
+	}
+	// A git command that was killed looks like a project without a remote.
+	if ctx.Err() != nil && !strategy.reportsLess {
+		return 0, errors.New(interruptedMsg)
 	}
 
 	recorder := newOutcomeRecorder()
@@ -185,7 +263,7 @@ func runUpdate(ctx context.Context, ex executor.Executor, cwd string, opts updat
 
 	pullTargets = runMovePhase(recorder, plan, opts, metaDir, result.LocalProjects, pullTargets)
 	runClonePhase(ctx, ex, recorder, plan, opts, parallel, concurrency, metaDir, cfg)
-	runPullPhase(ctx, ex, recorder, opts, parallel, concurrency, pullTargets)
+	runPullPhase(ctx, ex, recorder, opts, strategy, parallel, concurrency, pullTargets)
 
 	return reportUpdate(recorder.outcomes(), opts), nil
 }
@@ -282,7 +360,7 @@ func runClonePhase(ctx context.Context, ex executor.Executor, recorder *outcomeR
 	}
 }
 
-func runPullPhase(ctx context.Context, ex executor.Executor, recorder *outcomeRecorder, opts updateOptions, parallel bool, concurrency int, targets []pullTarget) {
+func runPullPhase(ctx context.Context, ex executor.Executor, recorder *outcomeRecorder, opts updateOptions, strategy pullStrategy, parallel bool, concurrency int, targets []pullTarget) {
 	if len(targets) == 0 {
 		return
 	}
@@ -301,23 +379,37 @@ func runPullPhase(ctx context.Context, ex executor.Executor, recorder *outcomeRe
 		byDir[t.dir] = t
 	}
 
-	label := "Pulling"
+	label := strategy.label
 	if opts.DryRun {
 		label = "Inspecting"
 	}
 	progress := output.StartProgress(label, len(targets))
 	results := loop.RunEach(ctx, dirs, parallel, concurrency, func(ctx context.Context, dir string) (*executor.Result, error) {
-		class, message := pullProject(ctx, ex, dir, opts.DryRun)
+		pulled := strategy.pull(ctx, ex, dir, opts.DryRun)
 		progress.Advance()
 		// The outcome travels in the result rather than being recorded here, so
-		// concurrent workers never write to the recorder.
-		return &executor.Result{ExitCode: int(class), Stdout: message}, nil
+		// concurrent workers never write to the recorder. It is never an error:
+		// that would cancel the other projects.
+		return &executor.Result{ExitCode: int(pulled.class), Stdout: pulled.message, Stderr: pulled.nextStep}, nil
 	})
+	outcomes := make([]pullOutcome, len(results))
+	for i, r := range results {
+		outcomes[i] = pullOutcome{class: outcomeClass(r.Result.ExitCode), message: r.Result.Stdout, nextStep: r.Result.Stderr}
+		if outcomes[i].class == outcomeBlocked {
+			outcomes[i] = strategy.pull(ctx, ex, dirs[i], opts.DryRun)
+		}
+		if outcomes[i].class == outcomeBlocked {
+			outcomes[i].class = outcomeFailed
+		}
+	}
 	progress.Stop()
 
-	for i, r := range results {
-		target := byDir[dirs[i]]
-		recorder.record(target.path, outcomeClass(r.Result.ExitCode), r.Result.Stdout)
+	for i, pulled := range outcomes {
+		if strategy.reportsLess {
+			recorder.recordPull(byDir[dirs[i]].path, pulled)
+		} else {
+			recorder.extend(targets[i].path, pulled)
+		}
 	}
 }
 
@@ -348,15 +440,8 @@ func pullProject(ctx context.Context, ex executor.Executor, dir string, dryRun b
 		return outcomeOK, "would pull" + dirtyNote
 	}
 
-	fetched, err := gitstate.Fetch(ctx, ex, dir)
-	if err != nil {
-		return outcomeFailed, fmt.Sprintf("fetch failed: %v", err)
-	}
-	if fetched.TimedOut {
-		return outcomeFailed, fmt.Sprintf("fetch timed out after %s", executor.DefaultTimeout)
-	}
-	if fetched.ExitCode != 0 {
-		return outcomeFailed, "fetch failed: " + gitstate.FirstLine(fetched.Stderr)
+	if err := fetchFailure(gitstate.Fetch(ctx, ex, dir)); err != nil {
+		return outcomeFailed, err.Error()
 	}
 
 	// An unborn branch has no HEAD to compare against its upstream — rev-list
@@ -398,6 +483,20 @@ func finishFastForward(ctx context.Context, ex executor.Executor, dir, successMe
 	return outcomeOK, successMessage + dirtyNote
 }
 
+// fetchFailure turns an unsuccessful fetch into an error that fits on a
+// per-project status line.
+func fetchFailure(fetched *executor.Result, err error) error {
+	switch {
+	case err != nil:
+		return fmt.Errorf("fetch failed: %w", err)
+	case fetched.TimedOut:
+		return fmt.Errorf("fetch timed out after %s", executor.DefaultTimeout)
+	case fetched.ExitCode != 0:
+		return errors.New("fetch failed: " + gitstate.FirstLine(fetched.Stderr))
+	}
+	return nil
+}
+
 func reportUpdate(outcomes []projectOutcome, opts updateOptions) int {
 	var failedProjects []string
 	okCount, skippedCount := 0, 0
@@ -426,6 +525,12 @@ func reportUpdate(outcomes []projectOutcome, opts updateOptions) int {
 		Total:          len(outcomes),
 		FailedProjects: failedProjects,
 	})
+
+	for _, o := range outcomes {
+		if o.NextStep != "" {
+			output.Warning(fmt.Sprintf("%s: %s", o.Path, o.NextStep))
+		}
+	}
 
 	if len(failedProjects) > 0 {
 		return 1

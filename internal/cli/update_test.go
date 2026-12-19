@@ -560,3 +560,38 @@ func assertCloneConcurrency(t *testing.T, maxInFlight, wantMaxInFlight int) {
 	assert.Greater(t, maxInFlight, 1, "clones run at the same time")
 	assert.LessOrEqual(t, maxInFlight, wantMaxInFlight, "the concurrency bounds the clone pool")
 }
+
+// gogo sync reports more in these cases; gogo update keeps its output.
+func TestUpdateReportsWhatItAlwaysDid(t *testing.T) {
+	t.Run("a directory that is configured twice, once", func(t *testing.T) {
+		buf := captureOutput(t)
+		metaDir := setupMetaRepo(t, map[string]string{"api": "git@github.com:org/api.git", "./api": "git@github.com:org/api.git"})
+		ex := &updateExecutor{repos: map[string]repoState{
+			repoDir(metaDir, "api"): {remote: "git@github.com:org/api.git", behind: 1},
+		}}
+		require.NoError(t, os.MkdirAll(filepath.Join(repoDir(metaDir, "api"), ".git"), 0o755))
+
+		code, err := runUpdate(context.Background(), ex, metaDir, updateOptions{})
+
+		require.NoError(t, err)
+		assert.Equal(t, 0, code)
+		assert.Equal(t, 1, strings.Count(buf.String(), "updated (1 commit(s))"), buf.String())
+	})
+
+	t.Run("a move, without the pull that followed it", func(t *testing.T) {
+		buf := captureOutput(t)
+		metaDir := setupMetaRepo(t, map[string]string{"api": "git@github.com:org/api.git"})
+		old := repoDir(metaDir, "old")
+		require.NoError(t, os.MkdirAll(filepath.Join(old, ".git"), 0o755))
+		state := repoState{remote: "git@github.com:org/api.git", fetchErr: "fatal: unreachable"}
+		ex := &updateExecutor{repos: map[string]repoState{old: state, repoDir(metaDir, "api"): state}}
+
+		code, err := runUpdate(context.Background(), ex, metaDir, updateOptions{})
+
+		require.NoError(t, err)
+		assert.Equal(t, 0, code)
+		assert.True(t, ex.ran("fetch", repoDir(metaDir, "api")))
+		assert.Contains(t, buf.String(), "moved from old")
+		assert.NotContains(t, buf.String(), "unreachable")
+	})
+}

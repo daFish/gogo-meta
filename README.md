@@ -15,6 +15,7 @@ Reimplementation of [gogo-meta](https://github.com/daFish/gogo-meta/tree/44344a1
 
 - Clone entire project ecosystems with one command
 - Converge the working copy on the configuration with one command (`gogo update`)
+- Update the default branch of every project without losing your place: your branch and uncommitted changes are restored (`gogo sync`)
 - Execute arbitrary commands across all repositories
 - Parallel execution by default, with a sequential opt-out per config, command or call
 - Flexible filtering (include/exclude by name or pattern)
@@ -115,7 +116,7 @@ gogo exec "git status" --sequential
 
 ### .gogo
 
-The config file defines child repositories, ignore patterns, groups, predefined commands and how commands are executed. Both JSON and YAML formats are supported.
+The config file defines child repositories, ignore patterns, groups, predefined commands, how commands are executed and the defaults of `gogo sync`. Both JSON and YAML formats are supported.
 
 gogo looks for config files in the following order of precedence: `.gogo` (JSON) > `.gogo.yaml` > `.gogo.yml`. The first file found is used.
 
@@ -155,6 +156,9 @@ gogo looks for config files in the following order of precedence: `.gogo` (JSON)
   "execution": {
     "mode": "parallel",
     "concurrency": 8
+  },
+  "sync": {
+    "rebase": false
   }
 }
 ```
@@ -204,6 +208,10 @@ commands:
 execution:
   mode: parallel
   concurrency: 8
+
+# Defaults of gogo sync (see Sync below)
+sync:
+  rebase: false
 ```
 
 ### Schema
@@ -220,7 +228,7 @@ location in it and what is wrong:
 
 ```text
 $ gogo git status
-✗ .gogo: unknown key "group" (allowed: $schema, projects, ignore, groups, commands, execution)
+✗ .gogo: unknown key "group" (allowed: $schema, projects, ignore, groups, commands, execution, sync)
 ✗ .gogo: commands.build.concurrency: must be >= 1 (got 0)
 ✗ .gogo: commands.test: unknown key "paralel" (allowed: cmd, description, parallel, concurrency, groups, includeOnly, excludeOnly, includePattern, excludePattern)
 ✗ .gogo.local: execution: unknown key "mdoe" (allowed: mode, concurrency)
@@ -332,8 +340,8 @@ projects still run concurrently. While a parallel run is in progress, a
 terminal shows a progress line that names the project the output is waiting
 on, so a slow project near the top does not look like a hang:
 `⠋ Running 5/12, waiting on backend (3s)`. Piped output and CI logs get no
-progress line. `gogo update` and `gogo git update` print their own report, as
-before.
+progress line. `gogo update`, `gogo sync` and `gogo git update` print their own
+report instead.
 
 **Rate-limited git hosts.** Several concurrent ssh connections can trip
 `MaxStartups` or a rate limit on some git hosts, which shows up as failed
@@ -343,6 +351,34 @@ machine, instead of passing `--concurrency` on every call.
 
 `gogo git commit` always runs one project at a time, whatever the config and
 the flags say, because commit hooks and signing expect one commit at a time.
+The rebases of [`gogo sync`](#gogo-sync) run one at a time for the same reason;
+everything else that command does follows the settings above.
+
+### Sync
+
+The top-level `sync` block sets the defaults of [`gogo sync`](#gogo-sync) for
+the whole workspace:
+
+```text
+sync:
+  rebase: true   # default: false
+```
+
+| Key      | Values                                                                     | Default |
+| -------- | -------------------------------------------------------------------------- | ------- |
+| `rebase` | `true` or `false`: rebase working branches onto the updated default branch | `false` |
+
+The setting applies to every project that is not on its default branch; there is
+no setting per project. Read [Rebasing](#rebasing-the-working-branch) before you
+turn it on in a shared config: it rewrites commits.
+
+An empty block (`sync: {}`, or `sync:` with no value in YAML) sets nothing. The
+value is taken from the first of these sources that sets it: `--rebase` or
+`--rebase=false` on the command line, `sync.rebase` from the merged config, and
+the built-in default, which is off. So with `rebase: true` in `.gogo`, anyone can
+opt out with `rebase: false` in their
+[`.gogo.local`](#personal-overlay-gogolocal), or for one run with
+`gogo sync --rebase=false`.
 
 ### Multiple Config Files
 
@@ -362,8 +398,8 @@ Overlay files follow the same format as the primary config (JSON or YAML). When 
 - **Groups**: overlay entries are added; on name conflict the overlay wins
   (the overlay's project list replaces the base one)
 - **Commands**: overlay entries are added; on key conflict the overlay wins
-- **Execution**: merged key by key; a key the overlay sets wins, a key it
-  leaves out keeps the base value
+- **Execution** and **Sync**: merged key by key; a key the overlay sets wins, a
+  key it leaves out keeps the base value
 
 A group in an overlay may list projects defined in the base config, and vice
 versa. At runtime group members are checked against the merged configuration;
@@ -378,7 +414,7 @@ Write commands (`project create`, `project import`) only modify the primary conf
 
 A `.gogo.local` file sitting next to the primary config is **auto-merged on every normal command** (no `-f` needed) — think of it like `docker-compose.override.yml`. Its filename follows the primary's format: `.gogo.local` beside a JSON `.gogo`, `.gogo.local.yaml` beside a `.gogo.yaml`. Merge order is **primary → `.gogo.local` → `-f` overlays**.
 
-Use it for personal additions: extra repos only you work with, a shared template you'd rather not pass with `-f` every time, or your own [`execution`](#execution) setting (for example `mode: sequential` when your git host limits concurrent connections) without touching the shared `.gogo`. It is **not** merged by write commands (`project create`, `project import`, `git clone`), so your personal projects never leak into the shared `.gogo`.
+Use it for personal additions: extra repos only you work with, a shared template you'd rather not pass with `-f` every time, or your own [`execution`](#execution) or [`sync`](#sync) setting (for example `mode: sequential` when your git host limits concurrent connections, or `rebase: true` to rebase on your machine only) without touching the shared `.gogo`. It is **not** merged by write commands (`project create`, `project import`, `git clone`), so your personal projects never leak into the shared `.gogo`.
 
 #### Two-layer ignore model
 
@@ -872,7 +908,9 @@ gogo update --group backend    # restrict to a group
 **What it never does.** `gogo update` does not merge, rebase, stash, or switch
 branches. Each present project is fetched and then advanced with
 `git merge --ff-only`, so a project that has diverged from its upstream is
-reported and left untouched for you to resolve.
+reported and left untouched for you to resolve. It only advances the branch each
+project is on; to update the default branch while you work on another one, use
+[`gogo sync`](#gogo-sync).
 
 A dirty working tree is not a reason to skip a project: the fast-forward is
 attempted, and git itself refuses it when your local changes would be
@@ -892,6 +930,183 @@ skipped never cause a non-zero exit.
 
 Passing `--no-migrate --no-clone --no-pull` together is an error: there would be
 nothing left to do.
+
+---
+
+### `gogo sync`
+
+Converge the working copy like [`gogo update`](#gogo-update), but fast-forward the
+**default branch** of every project instead of the branch it is on, and put you
+back on your branch with your uncommitted changes restored. It needs git 2.27 or
+newer.
+
+```bash
+gogo sync                    # move, clone and update every default branch
+gogo sync --dry-run          # show what would happen, change nothing
+gogo sync --rebase           # also rebase working branches onto the default branch
+gogo sync --rebase=false     # do not rebase, whatever the config says
+gogo sync --group backend    # restrict to a group
+```
+
+| Option                   | Description                                                               |
+| ------------------------ | ------------------------------------------------------------------------- |
+| `--dry-run`              | List the steps for each project without changing anything                 |
+| `--no-migrate`           | Do not move projects checked out at another path                          |
+| `--no-clone`             | Do not clone projects that are missing                                    |
+| `--rebase`               | Rebase working branches onto the default branch, overriding `sync.rebase` |
+| `--parallel`             | Clone and sync concurrently, overriding `execution.mode`                  |
+| `--sequential`           | Clone and sync one project at a time                                      |
+| `--concurrency <n>`      | Max parallel processes (default: 4)                                       |
+| `--group <names>`        | Only target projects of the named group(s)                                |
+| `--include-only <dirs>`  | Only sync specified projects                                              |
+| `--exclude-only <dirs>`  | Skip specified projects                                                   |
+| `--include-pattern <re>` | Include projects matching a regex                                         |
+| `--exclude-pattern <re>` | Exclude projects matching a regex                                         |
+
+Projects that moved are renamed and missing ones are cloned, exactly as in
+`gogo update`. Each remaining project is fetched, and when there is something to
+update, gogo:
+
+1. stashes your uncommitted changes, untracked files included
+2. switches to the default branch, creating it if there is no local one
+3. fast-forwards it to `origin/<default>`
+4. switches back to the branch or commit you were on
+5. rebases that branch onto the default branch, if
+   [rebasing](#rebasing-the-working-branch) is on
+6. restores your changes; what was staged is staged again where git can do so
+
+Steps that do not apply are left out, and a working copy with nothing to update is
+not touched. Ignored files are not stashed: if the default branch tracks a file
+that is ignored on yours (a `.env`, say), gogo reports the project as failed
+rather than overwrite it. Once gogo has started to change a project, neither
+Ctrl-C nor closing the terminal interrupts it: that project is finished first, so
+no work is left behind in a stash. If gogo was killed all the same, the next run
+tells you about the changes that are still in the stash. Two runs in the same
+repository take turns.
+
+| Situation                                                | Result                                                                  |
+| -------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Default branch behind origin                             | `main updated (N commit(s)), back on feature/x, local changes restored` |
+| No local default branch                                  | `main created`, tracking origin                                         |
+| Nothing to update                                        | `main up to date` — the working copy is not touched                     |
+| Default branch ahead only                                | `main up to date (ahead N, not pushed)` — nothing is pushed for you     |
+| Default branch diverged from origin                      | **failed** — untouched and not rebased, resolve it manually             |
+| Default branch checked out in another worktree           | updated there if that is a project too, otherwise **failed**            |
+| Working branch rebased                                   | `feature/x rebased onto main`                                           |
+| Rebase asked for, but not safe or not possible           | `not rebased (<reason>)`, see [below](#rebasing-the-working-branch)     |
+| Detached HEAD                                            | default branch updated, then the same commit is checked out again       |
+| On another branch without commits                        | skipped, and the run still succeeds                                     |
+| Merge, rebase, cherry-pick, revert or bisect in progress | **failed** — untouched, finish or abort it first                        |
+| Unresolved conflicts from before                         | **failed** — untouched, resolve them first                              |
+| Stashing would lose something                            | **failed** — untouched, see [below](#what-a-stash-does-not-keep)        |
+| Default branch of origin unknown or not fetched          | **failed** — untouched, the message says what to run                    |
+| Origin has no commits                                    | **failed** — untouched                                                  |
+| git refuses a step                                       | **failed** — back on your branch, local changes restored                |
+| Conflicts while rebasing or restoring changes            | **failed** — left for you to resolve, see below                         |
+| Occupied by a different repository                       | **failed** — no move is applied for any project                         |
+
+Exit code is `1` when any project failed, `0` otherwise. Projects that were
+skipped never cause a non-zero exit. A dry run does not contact the remotes, so it
+lists the steps that would run if there is something to update. What it can tell
+without them, such as a default branch that already diverged, fails the dry run as
+it would fail the real one.
+
+**Which branch is the default branch.** The one recorded in `origin/HEAD`, which
+git sets when it clones. gogo asks origin only when nothing is recorded, and
+never guesses a name: if origin does not say either, the project fails. The
+record does not follow a rename on the server, so after the default branch was
+renamed, refresh it:
+
+```bash
+git remote set-head origin --auto               # in one project
+gogo exec "git remote set-head origin --auto"   # in every project
+```
+
+**Your working branch is not pulled.** `gogo sync` does not update it from its own
+upstream, so commits others pushed to `origin/feature/x` do not arrive. Use
+`gogo update` for that, and do so before you rebase a branch others push to.
+Nothing is ever pushed.
+
+#### Conflicts
+
+gogo never resolves a conflict. It leaves the project as git left it, keeps the
+entry of anything it stashed, exits with `1` and prints the next step for each
+affected project after the summary:
+
+- **Restoring your changes conflicts.** This can happen when you work directly on
+  the default branch, or after a rebase. The changes are applied with conflict
+  markers. Resolve them, do whatever else the next step lists, then run
+  `git stash drop`; until then your changes are also kept in the stash.
+- **The rebase conflicts.** The rebase is left in progress, and changes that were
+  stashed are *not* applied on top of it. Resolve the conflicts and run
+  `git rebase --continue`. Only if the printed next step says so, run
+  `git stash pop --index` afterwards to get your local changes back: when gogo
+  stashed nothing, that command would apply an older stash of yours.
+- **An untracked file now exists in the updated branch.** Everything else is
+  restored, but your version of that file stays in the stash entry. The next step
+  names the file and the entry. Copy it out before you drop the entry, for
+  example with `git show '4f2a9c0^3:notes.txt' > my-notes.txt`.
+- **Staged changes cannot be staged again.** Your files are restored. If you had
+  staged a version that differs from the file, that version stays in the stash
+  entry, and the next step names it (`git show '4f2a9c0^2:<file>'`).
+
+The stash entry is also kept, and not applied, when gogo cannot switch back to
+your branch, so your changes never land on the wrong one. Worktrees of one
+repository share its stash, so there the next steps name the entry by its id
+instead of relying on it being the latest.
+
+#### What a stash does not keep
+
+A git stash does not save everything it removes. gogo looks for these cases first
+and leaves the project untouched when it finds one:
+
+- changes to a file marked `git update-index --assume-unchanged`. Mark it with
+  `--skip-worktree` instead, which git respects.
+- an ignored file or a git repository in the place of a tracked file, for example in
+  a directory that replaced it
+- a nested repository that git does not recognize as one, because its `.git`
+  directory is damaged
+
+Some things no check can save. They only matter for projects that have uncommitted
+changes and something to update:
+
+- What a clean filter removes from a file, such as notebook outputs stripped by
+  `nbstripout`, is gone from the restored file. Line endings can change in the same
+  way with `core.autocrlf`.
+- Empty directories, a commit message prepared by `git merge --squash`, and the
+  permissions of tracked files beyond the executable bit are not restored. Those of
+  untracked files that not everybody may read, such as keys, and of directories with
+  untracked files that not everybody may enter are. When your changes stay in the
+  stash, the next step has the `chmod` commands to run after you restore them.
+
+#### Rebasing the working branch
+
+Off by default. Turn it on for one run with `--rebase`, or for every run with
+[`sync.rebase`](#sync). Know what it does before you do:
+
+- It applies to **every project that is not on its default branch**, long-lived
+  branches such as `develop` or `release/1.x` included. To leave a project out,
+  exclude it from the run with a filter.
+- It **rewrites commits**. A branch that was already pushed needs a force push
+  afterwards (`git push --force-with-lease`). gogo does not do that for you, and
+  `gogo git push` is rejected for such a branch. Merge commits on the branch are
+  flattened, as with any plain `git rebase`.
+- It **leaves a branch alone** when git would lose something without a word: when a
+  merge commit on it is not what git makes of its parents, because it resolved
+  conflicts or left something out, when it merged more than two branches at once,
+  when a file marked `--assume-unchanged` has changes, or when one of its commits has
+  a file that is ignored and present now. The result says `not rebased` and why. Run
+  `git rebase` yourself if that is what you want. Branches with merge commits need
+  git 2.35 or later.
+- It runs whenever the branch lacks commits of the default branch, even if this
+  run fetched nothing new.
+- Rebases run one project at a time, even with `--parallel`, because they can
+  trigger commit signing.
+
+A branch that shares no history with the default branch, such as `gh-pages`, is
+never rebased, and neither is one in a shallow clone whose history is too short, or
+anything in a project whose default branch has diverged from origin. If a rebase fails for a reason other than conflicts, such as
+commit signing, gogo aborts it and restores your branch and your changes.
 
 ---
 
@@ -934,6 +1149,9 @@ gogo git status
 
 # Create feature branch everywhere
 gogo git checkout -b feature/my-feature
+
+# Update the default branch everywhere without leaving the feature branch
+gogo sync
 
 # Run tests
 gogo npm run test
@@ -989,6 +1207,8 @@ make all            # Clean, lint, test-coverage, then build
 │   ├── config/        # Config parsing, merging, validation
 │   ├── executor/      # Shell command execution
 │   ├── filter/        # Include/exclude filtering
+│   ├── gitstate/      # Git inspection, fetch and fast-forward
+│   ├── gitwork/       # Git stash, branch switching and rebase
 │   ├── loop/          # Multi-repo orchestration
 │   ├── output/        # Terminal formatting
 │   └── ssh/           # SSH host key management
@@ -1004,7 +1224,7 @@ gogo runs arbitrary shell commands from the `.gogo` file (`gogo run`) and from t
 ## Requirements
 
 - Go 1.24 or higher
-- Git
+- Git (2.27 or newer for `gogo sync`)
 
 ## License
 

@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -1322,4 +1323,229 @@ func TestProjectChangesKeepExecution(t *testing.T) {
 	assert.Equal(t, want, cfg.Execution, "the original config is untouched")
 
 	assert.Nil(t, AddProject(MetaConfig{Projects: map[string]string{}}, "b", "urlB").Execution)
+}
+
+func TestSyncConfigInConfigFiles(t *testing.T) {
+	cases := []struct {
+		name    string
+		file    string
+		content string
+		want    *SyncConfig
+	}{
+		{"JSON block", ".gogo", `{"projects":{},"sync":{"rebase":true}}`, &SyncConfig{Rebase: ptr(true)}},
+		{"YAML block", ".gogo.yaml", "projects: {}\nsync:\n  rebase: true\n", &SyncConfig{Rebase: ptr(true)}},
+		{"JSON turned off", ".gogo", `{"sync":{"rebase":false}}`, &SyncConfig{Rebase: ptr(false)}},
+		{"YAML turned off", ".gogo.yml", "sync:\n  rebase: false\n", &SyncConfig{Rebase: ptr(false)}},
+		{"JSON null rebase", ".gogo", `{"sync":{"rebase":null}}`, &SyncConfig{}},
+		{"YAML null rebase", ".gogo.yaml", "sync:\n  rebase: null\n", &SyncConfig{}},
+		{"JSON empty block", ".gogo", `{"sync":{}}`, &SyncConfig{}},
+		{"YAML empty block", ".gogo.yaml", "sync: {}\n", &SyncConfig{}},
+		{"JSON null block", ".gogo", `{"sync":null}`, nil},
+		{"YAML block without a value", ".gogo.yaml", "sync:\n", nil},
+		{"JSON without the block", ".gogo", `{"projects":{}}`, nil},
+		{"YAML without the block", ".gogo.yaml", "projects: {}\n", nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, tc.file), tc.content)
+
+			result, err := ReadMetaConfig(dir, []string{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, result.Config.Sync)
+		})
+	}
+}
+
+func TestSyncConfigSettings(t *testing.T) {
+	cases := []struct {
+		name       string
+		sync       *SyncConfig
+		wantRebase bool
+		wantSet    bool
+	}{
+		{"nil block", nil, false, false},
+		{"empty block", &SyncConfig{}, false, false},
+		{"on", &SyncConfig{Rebase: ptr(true)}, true, true},
+		{"off", &SyncConfig{Rebase: ptr(false)}, false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rebase, set := tc.sync.RebaseWorkingBranch()
+			assert.Equal(t, tc.wantRebase, rebase)
+			assert.Equal(t, tc.wantSet, set)
+		})
+	}
+}
+
+func TestMergeConfigsSync(t *testing.T) {
+	cases := []struct {
+		name    string
+		base    *SyncConfig
+		overlay *SyncConfig
+		want    *SyncConfig
+	}{
+		{"neither side", nil, nil, nil},
+		{"base only", &SyncConfig{Rebase: ptr(true)}, nil, &SyncConfig{Rebase: ptr(true)}},
+		{"overlay only", nil, &SyncConfig{Rebase: ptr(true)}, &SyncConfig{Rebase: ptr(true)}},
+		{"empty overlay keeps the base", &SyncConfig{Rebase: ptr(true)}, &SyncConfig{}, &SyncConfig{Rebase: ptr(true)}},
+		{"overlay turns it on", &SyncConfig{Rebase: ptr(false)}, &SyncConfig{Rebase: ptr(true)}, &SyncConfig{Rebase: ptr(true)}},
+		{"overlay turns it off", &SyncConfig{Rebase: ptr(true)}, &SyncConfig{Rebase: ptr(false)}, &SyncConfig{Rebase: ptr(false)}},
+		{"both empty", &SyncConfig{}, &SyncConfig{}, &SyncConfig{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			merged := MergeConfigs(MetaConfig{Sync: tc.base}, MetaConfig{Sync: tc.overlay})
+			assert.Equal(t, tc.want, merged.Sync)
+		})
+	}
+
+	t.Run("shares no pointers with its inputs", func(t *testing.T) {
+		base := MetaConfig{Sync: &SyncConfig{Rebase: ptr(true)}}
+		overlay := MetaConfig{Sync: &SyncConfig{Rebase: ptr(true)}}
+
+		*MergeConfigs(base, MetaConfig{}).Sync.Rebase = false
+		*MergeConfigs(base, overlay).Sync.Rebase = false
+
+		assert.Equal(t, &SyncConfig{Rebase: ptr(true)}, base.Sync)
+		assert.Equal(t, &SyncConfig{Rebase: ptr(true)}, overlay.Sync)
+	})
+
+	t.Run("leaves the execution block alone", func(t *testing.T) {
+		base := MetaConfig{Execution: &ExecutionConfig{Mode: ExecutionSequential}}
+		merged := MergeConfigs(base, MetaConfig{Sync: &SyncConfig{Rebase: ptr(true)}})
+		assert.Equal(t, base.Execution, merged.Execution)
+		assert.Equal(t, &SyncConfig{Rebase: ptr(true)}, merged.Sync)
+	})
+}
+
+func TestReadMetaConfigMergesSyncKeyByKey(t *testing.T) {
+	cases := []struct {
+		name     string
+		primary  string
+		local    string
+		overlay  string
+		overlays []string
+		want     *SyncConfig
+	}{
+		{
+			name:    "local turns it off for one machine",
+			primary: `{"projects":{},"sync":{"rebase":true}}`,
+			local:   `{"sync":{"rebase":false}}`,
+			want:    &SyncConfig{Rebase: ptr(false)},
+		},
+		{
+			name:    "local empty block keeps the primary value",
+			primary: `{"projects":{},"sync":{"rebase":true}}`,
+			local:   `{"sync":{}}`,
+			want:    &SyncConfig{Rebase: ptr(true)},
+		},
+		{
+			name:    "local null keeps the primary value",
+			primary: `{"projects":{},"sync":{"rebase":true}}`,
+			local:   `{"sync":{"rebase":null}}`,
+			want:    &SyncConfig{Rebase: ptr(true)},
+		},
+		{
+			name:    "local block without a primary block",
+			primary: `{"projects":{}}`,
+			local:   `{"sync":{"rebase":true}}`,
+			want:    &SyncConfig{Rebase: ptr(true)},
+		},
+		{
+			name:    "local file without the block",
+			primary: `{"projects":{},"sync":{"rebase":true}}`,
+			local:   `{"execution":{"mode":"sequential"}}`,
+			want:    &SyncConfig{Rebase: ptr(true)},
+		},
+		{
+			name:     "-f overlay wins over the primary",
+			primary:  `{"projects":{},"sync":{"rebase":true}}`,
+			overlay:  `{"sync":{"rebase":false}}`,
+			overlays: []string{".gogo.devops"},
+			want:     &SyncConfig{Rebase: ptr(false)},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, ".gogo"), tc.primary)
+			if tc.local != "" {
+				writeFile(t, filepath.Join(dir, ".gogo.local"), tc.local)
+			}
+			if tc.overlay != "" {
+				writeFile(t, filepath.Join(dir, ".gogo.devops"), tc.overlay)
+			}
+
+			result, err := ReadMetaConfig(dir, tc.overlays)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, result.Config.Sync)
+		})
+	}
+}
+
+func TestSyncConfigSerialization(t *testing.T) {
+	for _, format := range []ConfigFormat{FormatJSON, FormatYAML} {
+		t.Run(string(format)+"/a config without the block is written unchanged", func(t *testing.T) {
+			cfg := MetaConfig{Projects: map[string]string{"a": "urlA"}, Ignore: []string{".git"}}
+
+			written, err := serializeContent(&cfg, format)
+			require.NoError(t, err)
+			assert.NotContains(t, string(written), "sync")
+
+			reread, err := parseContent(written, format)
+			require.NoError(t, err)
+			assert.Nil(t, reread.Sync)
+			rewritten, err := serializeContent(reread, format)
+			require.NoError(t, err)
+			assert.Equal(t, string(written), string(rewritten))
+		})
+
+		for _, rebase := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/rebase %t round-trips", format, rebase), func(t *testing.T) {
+				cfg := MetaConfig{
+					Projects: map[string]string{"a": "urlA"},
+					Ignore:   []string{".git"},
+					Sync:     &SyncConfig{Rebase: &rebase},
+				}
+
+				written, err := serializeContent(&cfg, format)
+				require.NoError(t, err)
+				reread, err := parseContent(written, format)
+				require.NoError(t, err)
+				assert.Equal(t, cfg.Sync, reread.Sync)
+			})
+		}
+
+		t.Run(string(format)+"/unset keys are left out", func(t *testing.T) {
+			cfg := MetaConfig{Projects: map[string]string{}, Ignore: []string{}, Sync: &SyncConfig{}}
+
+			written, err := serializeContent(&cfg, format)
+			require.NoError(t, err)
+			assert.NotContains(t, string(written), "rebase")
+		})
+	}
+}
+
+func TestProjectChangesKeepSync(t *testing.T) {
+	cfg := MetaConfig{
+		Projects: map[string]string{"a": "urlA"},
+		Sync:     &SyncConfig{Rebase: ptr(true)},
+	}
+	want := &SyncConfig{Rebase: ptr(true)}
+
+	added := AddProject(cfg, "b", "urlB")
+	assert.Equal(t, want, added.Sync)
+	removed := RemoveProject(cfg, "a")
+	assert.Equal(t, want, removed.Sync)
+
+	*added.Sync.Rebase = false
+	*removed.Sync.Rebase = false
+	assert.Equal(t, want, cfg.Sync, "the original config is untouched")
+
+	assert.Nil(t, AddProject(MetaConfig{Projects: map[string]string{}}, "b", "urlB").Sync)
 }

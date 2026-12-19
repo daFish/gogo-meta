@@ -44,6 +44,7 @@ func NewRootCommand(version string) *cobra.Command {
 		newValidateCmd(),
 		newMigrateCmd(),
 		newUpdateCmd(),
+		newSyncCmd(),
 		newGitCmd(),
 		newProjectCmd(),
 		newNpmCmd(),
