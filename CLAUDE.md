@@ -46,6 +46,7 @@ internal/
 │   ├── project.go         # gogo project (parent command)
 │   ├── project_create.go  # gogo project create
 │   ├── project_import.go  # gogo project import
+│   ├── project_target.go  # config file that project create/import write to (--local, -f)
 │   ├── npm.go             # gogo npm (parent command)
 │   ├── npm_install.go     # gogo npm install / ci
 │   ├── npm_link.go        # gogo npm link
@@ -107,7 +108,7 @@ gogo migrate [--dry-run]           # Move/rename working-copy dirs to match conf
 gogo git clone <url>               # Clone meta + children
 gogo git update                    # Clone missing repos
 gogo git status|pull|push|branch|checkout|commit
-gogo project create|import
+gogo project create|import [--local | -f <file>]  # Register in .gogo, .gogo.local or one overlay
 gogo npm install|ci|link|run
 
 # Global options
